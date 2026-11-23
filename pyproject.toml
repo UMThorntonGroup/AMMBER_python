@@ -64,13 +64,20 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+mcp = [
+    "mcp>=2.3,<3",
+]
 test = [
     "pytest",
     "flake8",
+    "mcp>=2.3,<3",
 ]
 
+[project.scripts]
+ammber-mcp = "ammber.mcp_server.cli:main"
+
 [tool.setuptools.packages.find]
-include = ["ammber"]
+include = ["ammber*"]
 
 [project.urls]
 Homepage = "https://github.com/UMThorntonGroup/AMMBER_python"
