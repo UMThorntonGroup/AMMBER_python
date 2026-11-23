@@ -55,6 +55,24 @@ def _simplex_grid(k, n):
     return (np.diff(edges, axis=1) - 1) / n
 
 
+def _grid_divisions(sizes, n, max_points):
+    """
+    Divisions per sublattice simplex for a phase whose sublattices have the
+    given numbers of constituents: n, coarsened by factors of 0.8 until the
+    Cartesian product of the sublattice grids has at most max_points points.
+    Only counts points, so no oversized grid is ever built.
+    """
+    m = n
+    while m > 1 and _grid_points(sizes, m) > max_points:
+        m = max(1, int(m * 0.8))
+    return m
+
+
+def _grid_points(sizes, m):
+    """Number of site-fraction points in the product of m-division sublattice grids."""
+    return math.prod(_simplex_grid_size(k, m) for k in sizes)
+
+
 def _sample_phase_grid(db, elements, components, phase, temperature, n, max_points):
     """
     Sample a phase on a regular grid of its sublattice site fractions.
@@ -67,10 +85,7 @@ def _sample_phase_grid(db, elements, components, phase, temperature, n, max_poin
     """
     constituents = Model(db, elements, phase).constituents
     sizes = [len(sublattice) for sublattice in constituents]
-    # Size the grid by counting first, so no oversized grid is ever built
-    m = n
-    while m > 1 and math.prod(_simplex_grid_size(k, m) for k in sizes) > max_points:
-        m = max(1, int(m * 0.8))
+    m = _grid_divisions(sizes, n, max_points)
     grids = [_simplex_grid(k, m) for k in sizes]
     if m < n:
         warnings.warn(
