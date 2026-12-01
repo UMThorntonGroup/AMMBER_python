@@ -8,19 +8,22 @@ temperature T_e and T_e - 50 K, and each parameter is taken as linear in T
 isotherms, a least-squares line). At or below T_e, the common tangent of
 FCC_A1 (Al) and AL2CU (theta) sets the tangent plane: the two solids are fitted
 near their equilibrium compositions and the (metastable or marginal) liquid
-near the eutectic liquid composition. Above T_e, the stable FCC_A1 + LIQUID
-tangent on the Al-rich side sets it: FCC_A1 and LIQUID are fitted near their
-equilibrium (solidus and liquidus) compositions and AL2CU near its eutectic
-composition.
+near the eutectic liquid composition. Above T_e (--tangent stable, the
+default), the stable FCC_A1 + LIQUID tangent on the Al-rich side sets it:
+FCC_A1 and LIQUID are fitted near their equilibrium (solidus and liquidus)
+compositions and AL2CU near its eutectic composition. With --tangent solids,
+the FCC_A1/AL2CU tangent is used at every temperature, metastable above T_e,
+and the liquid is always fitted near the eutectic liquid composition.
 
 Reference diagram: the lower convex hull of the TDB's sampled Gibbs energies at
 each temperature. Quadratic diagram: exact common tangents of the parabolas.
 Only LIQUID, FCC_A1 and AL2CU are included, on the Al-rich side up to Al2Cu.
 
 Usage: python examples/alcu_temperature_dependent_phase_diagram.py [--offsets -50 0 40]
+                                                                   [--tangent stable|solids]
 (--offsets: fit temperatures relative to T_e, default -50 0; writes
-examples/alcu_temperature_dependent_phase_diagram.png for the default and
-alcu_temperature_dependent_phase_diagram_<offsets>.png otherwise)
+examples/alcu_temperature_dependent_phase_diagram.png for the defaults and
+alcu_temperature_dependent_phase_diagram[_<offsets>][_solids-tangent].png otherwise)
 """
 
 import argparse
@@ -106,15 +109,16 @@ def tdb_two_phase_regions(T):
 # ---------------------------------------------------------------------------
 
 
-def fit_isotherm(T, Te, eutectic_centers):
+def fit_isotherm(T, Te, eutectic_centers, tangent="stable"):
     """
-    Quadratic fits at T. At or below Te, against the FCC_A1/AL2CU tangent; above
-    it, against the stable FCC_A1/LIQUID tangent at X_AL_SIDE. Phases in that
-    equilibrium are fitted near their equilibrium compositions, the others near
-    their eutectic compositions (eutectic_centers).
+    Quadratic fits at T. At or below Te, or at any T with tangent="solids",
+    against the FCC_A1/AL2CU tangent; above Te with tangent="stable", against
+    the stable FCC_A1/LIQUID tangent at X_AL_SIDE. Phases in that equilibrium
+    are fitted near their equilibrium compositions, the others near their
+    eutectic compositions (eutectic_centers).
     """
     system = sample(T)
-    if T <= Te + 1e-6:
+    if tangent == "solids" or T <= Te + 1e-6:
         equilibrium = solid_tangent(system)
     else:
         equilibrium = system.get_equilibrium([X_AL_SIDE])
@@ -206,7 +210,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--offsets", type=float, nargs="+", default=[-50.0, 0.0],
                         help="fit temperatures relative to T_e (K)")
-    offsets = sorted(parser.parse_args().offsets)
+    parser.add_argument("--tangent", choices=["stable", "solids"], default="stable",
+                        help="tangent above T_e: the stable FCC_A1/LIQUID one, or always FCC_A1/AL2CU")
+    args = parser.parse_args()
+    offsets = sorted(args.offsets)
 
     Te = brentq(liquid_margin_tdb, 805.0, 835.0, xtol=1e-3)
     system_e = sample(Te)
@@ -220,7 +227,7 @@ def main():
     eutectic_centers = {("FCC_A1" if name.startswith("FCC_A1") else name): comp for name, comp, _ in eq_e}
     eutectic_centers["LIQUID"] = np.array([x_liquid_e])
     fit_temperatures = [Te + offset for offset in offsets]
-    fits = [fit_isotherm(T, Te, eutectic_centers) for T in fit_temperatures]
+    fits = [fit_isotherm(T, Te, eutectic_centers, args.tangent) for T in fit_temperatures]
     system = TemperatureDependentQuadraticSystem.from_isothermal(fits)
     for name, phase in system.phases.items():
         A_zero = -phase.A[0, 0] / phase.A1[0, 0] if phase.A1[0, 0] else float("inf")
@@ -265,13 +272,16 @@ def main():
     ax.set_ylabel("temperature (K)")
     names = [f"{T:.0f} K" + (" (T$_e$)" if offset == 0 else "") for T, offset in zip(fit_temperatures, offsets)]
     listed = " and ".join(names) if len(names) == 2 else ", ".join(names[:-1]) + " and " + names[-1]
-    ax.set_title(f"Al-Cu: TDB vs quadratic fits at {listed}", fontsize=11)
+    method = "\n" + r"FCC/$\theta$ tangent at every temperature, liquid fitted about the eutectic" \
+        if args.tangent == "solids" else ""
+    ax.set_title(f"Al-Cu: TDB vs quadratic fits at {listed}{method}", fontsize=11)
     ax.grid(color="#e6e6e6", lw=0.6)
     ax.set_axisbelow(True)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
     ax.legend(loc="upper right", frameon=False, fontsize=9)
     suffix = "" if offsets == [-50.0, 0.0] else "_" + "_".join(f"{o:+g}" for o in offsets)
+    suffix += "_solids-tangent" if args.tangent == "solids" else ""
     out = HERE / f"alcu_temperature_dependent_phase_diagram{suffix}.png"
     fig.savefig(out, dpi=160)
     print("Saved", out)
