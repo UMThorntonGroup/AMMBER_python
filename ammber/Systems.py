@@ -145,6 +145,108 @@ def _simplex_distance(x, xref):
     return np.sqrt(np.sum(delta**2, axis=-1) + np.sum(delta, axis=-1) ** 2)
 
 
+def _write_system_dict(system_dict, components, solution_component, phase_values,
+                       n_indep, add_templates, c0, Vm, convert_to_volumetric_energy,
+                       phase_templates, phase_matrix_keys):
+    """
+    Shared body of the quadratic systems' ``add_to_dict``.
+
+    Writes the system-level fit fields and, for each phase, the entries of
+    ``phase_values[name]`` into ``system_dict["phases"][name]``, keeping every
+    other key. Maintains ``phase_order`` (existing order kept, new phases
+    appended) and warns when a phase-indexed matrix in ``phase_matrix_keys``
+    does not match it. With ``add_templates``, missing per-phase component
+    matrices named in ``phase_templates``, ``c0``, the phase-indexed matrices
+    and the other system-level fields are filled with placeholder -1 values.
+    """
+    if not isinstance(system_dict, dict):
+        raise TypeError("system_dict must be a dict")
+    if not isinstance(add_templates, (bool, np.bool_)):
+        raise TypeError("add_templates must be a bool")
+    if c0 is not None and not isinstance(c0, dict):
+        raise TypeError("c0 must be a dict mapping phase names to compositions")
+
+    system_dict["solution_component"] = solution_component
+    system_dict["components"] = list(components)
+    system_dict["convert_fractional_to_volumetric_energy"] = bool(
+        convert_to_volumetric_energy
+    )
+
+    phases = system_dict.setdefault("phases", {})
+    if not isinstance(phases, dict):
+        raise TypeError("system_dict['phases'] must be a dict keyed by phase name")
+    for phase_name, phase_data in phases.items():
+        if not isinstance(phase_data, dict):
+            raise ValueError(f"phase entry {phase_name!r} must be a dict")
+
+    phase_order = _existing_phase_order(system_dict, phases)
+
+    for phase_name, values in phase_values.items():
+        phase_data = phases.setdefault(phase_name, {})
+        phase_data.update(values)
+        if add_templates:
+            _add_phase_templates(phase_data, phase_name, n_indep[phase_name],
+                                 phase_templates, c0)
+
+    # Every phase in the dict appears in phase_order exactly once
+    unknown = [name for name in phase_order if name not in phases]
+    if unknown:
+        raise ValueError(f"phase_order names phases with no entry: {unknown}")
+    phase_order.extend(name for name in phases if name not in phase_order)
+    system_dict["phase_order"] = phase_order
+
+    n_phases = len(phase_order)
+    for key in phase_matrix_keys:
+        matrix = system_dict.get(key)
+        if matrix is not None and np.shape(matrix) != (n_phases, n_phases):
+            warnings.warn(
+                f"system_dict[{key!r}] has shape {np.shape(matrix)} but "
+                f"phase_order has {n_phases} phases",
+                UserWarning,
+                stacklevel=3,
+            )
+
+    if add_templates:
+        system_dict.setdefault("l_int", -1.0)
+        system_dict.setdefault("Vm", Vm if Vm is not None else -1.0)
+        system_dict.setdefault("order_parameters", list(phase_order))
+        system_dict.setdefault(
+            "dimensions",
+            {"length_scale": 0.0, "time_scale": 0.0, "energy_density_scale": 0.0},
+        )
+        for key in phase_matrix_keys:
+            system_dict.setdefault(key, np.full((n_phases, n_phases), -1.0).tolist())
+    return system_dict
+
+
+def _existing_phase_order(system_dict, phases):
+    """system_dict's phase_order (or the phases' order if absent), checked."""
+    phase_order = system_dict.get("phase_order")
+    if phase_order is None:
+        return list(phases)
+    if not isinstance(phase_order, list):
+        raise TypeError("system_dict['phase_order'] must be a list of phase names")
+    if len(set(phase_order)) != len(phase_order):
+        raise ValueError("phase_order contains duplicate phase names")
+    return list(phase_order)
+
+
+def _add_phase_templates(phase_data, phase_name, n_indep, matrix_keys, c0):
+    """Placeholder (-1) component matrices and c0 for a phase entry, unless present."""
+    for key in matrix_keys:
+        phase_data.setdefault(key, np.full((n_indep, n_indep), -1.0).tolist())
+    if "c0" in phase_data:
+        return
+    initial_composition = None if c0 is None else c0.get(phase_name)
+    if initial_composition is None:
+        phase_data["c0"] = np.full(n_indep, -1.0).tolist()
+        return
+    initial_composition = np.asarray(initial_composition, dtype=float).reshape(-1)
+    if initial_composition.size != n_indep:
+        raise ValueError(f"c0 for phase {phase_name!r} must contain {n_indep} values")
+    phase_data["c0"] = initial_composition.tolist()
+
+
 class IsothermalEquilibrium:
     """Labeled vertices of a lower-hull facet containing an equilibrium."""
 
@@ -1257,99 +1359,21 @@ class IsothermalQuadraticSystem:
         dict
             The updated ``system_dict``.
         """
-        if not isinstance(system_dict, dict):
-            raise TypeError("system_dict must be a dict")
-        if not isinstance(add_templates, (bool, np.bool_)):
-            raise TypeError("add_templates must be a bool")
-        if c0 is not None and not isinstance(c0, dict):
-            raise TypeError("c0 must be a dict mapping phase names to compositions")
-
-        system_dict["solution_component"] = self.solution_component
-        system_dict["components"] = list(self.components)
-        system_dict["convert_fractional_to_volumetric_energy"] = bool(
-            convert_to_volumetric_energy
+        phase_values = {
+            name: {
+                "c_ref": phase.c_ref.tolist(),
+                "A": phase.A.tolist(),
+                "B": phase.B.tolist(),
+                "C": phase.C,
+            }
+            for name, phase in self.phases.items()
+        }
+        n_indep = {name: phase.n_indep for name, phase in self.phases.items()}
+        _write_system_dict(
+            system_dict, self.components, self.solution_component, phase_values,
+            n_indep, add_templates, c0, Vm, convert_to_volumetric_energy,
+            phase_templates=("D",), phase_matrix_keys=("sigma", "mu_int"),
         )
-
-        phases = system_dict.setdefault("phases", {})
-        if not isinstance(phases, dict):
-            raise TypeError("system_dict['phases'] must be a dict keyed by phase name")
-        for phase_name, phase_data in phases.items():
-            if not isinstance(phase_data, dict):
-                raise ValueError(f"phase entry {phase_name!r} must be a dict")
-
-        phase_order = system_dict.get("phase_order")
-        if phase_order is None:
-            phase_order = list(phases)
-        elif not isinstance(phase_order, list):
-            raise TypeError("system_dict['phase_order'] must be a list of phase names")
-        else:
-            phase_order = list(phase_order)
-        if len(set(phase_order)) != len(phase_order):
-            raise ValueError("phase_order contains duplicate phase names")
-
-        for phase_name, phase in self.phases.items():
-            phase_data = phases.setdefault(phase_name, {})
-            phase_data["c_ref"] = phase.c_ref.tolist()
-            phase_data["A"] = phase.A.tolist()
-            phase_data["B"] = phase.B.tolist()
-            phase_data["C"] = phase.C
-
-            if add_templates:
-                phase_data.setdefault(
-                    "D", np.full((phase.n_indep, phase.n_indep), -1.0).tolist()
-                )
-                if "c0" not in phase_data:
-                    initial_composition = None if c0 is None else c0.get(phase_name)
-                    if initial_composition is None:
-                        phase_data["c0"] = np.full(phase.n_indep, -1.0).tolist()
-                    else:
-                        initial_composition = np.asarray(
-                            initial_composition, dtype=float
-                        ).reshape(-1)
-                        if initial_composition.size != phase.n_indep:
-                            raise ValueError(
-                                f"c0 for phase {phase_name!r} must contain "
-                                f"{phase.n_indep} values"
-                            )
-                        phase_data["c0"] = initial_composition.tolist()
-
-        # Every phase in the dict appears in phase_order exactly once
-        unknown = [name for name in phase_order if name not in phases]
-        if unknown:
-            raise ValueError(f"phase_order names phases with no entry: {unknown}")
-        phase_order.extend(name for name in phases if name not in phase_order)
-        system_dict["phase_order"] = phase_order
-
-        n_phases = len(phase_order)
-        for key in ("sigma", "mu_int"):
-            matrix = system_dict.get(key)
-            if matrix is not None and np.shape(matrix) != (n_phases, n_phases):
-                warnings.warn(
-                    f"system_dict[{key!r}] has shape {np.shape(matrix)} but "
-                    f"phase_order has {n_phases} phases",
-                    UserWarning,
-                    stacklevel=2,
-                )
-
-        if add_templates:
-            system_dict.setdefault("l_int", -1.0)
-            system_dict.setdefault("Vm", Vm if Vm is not None else -1.0)
-            system_dict.setdefault("order_parameters", list(phase_order))
-            system_dict.setdefault(
-                "dimensions",
-                {
-                    "length_scale": 0.0,
-                    "time_scale": 0.0,
-                    "energy_density_scale": 0.0,
-                },
-            )
-            system_dict.setdefault(
-                "sigma", np.full((n_phases, n_phases), -1.0).tolist()
-            )
-            system_dict.setdefault(
-                "mu_int", np.full((n_phases, n_phases), -1.0).tolist()
-            )
-
         return system_dict
 
     def to_discrete(self, xdata=None, npts=21):
@@ -1408,3 +1432,312 @@ class IsothermalQuadraticSystem:
                 )
             discrete_system.phases[name] = phase.discretize(xdata)
         return discrete_system
+
+
+def _linear_fit_in_T(temperatures, values):
+    """
+    Least-squares fit of values(T) = value0 + value1 * T, entrywise.
+
+    Parameters
+    ----------
+    temperatures : array, shape (n_T,)
+    values : array, shape (n_T, ...)
+
+    Returns
+    -------
+    value0, value1 : arrays of shape values.shape[1:]
+    max_residual : float
+        Largest absolute deviation of the samples from the fitted line.
+    """
+    temperatures = np.asarray(temperatures, dtype=float)
+    values = np.asarray(values, dtype=float)
+    flat = values.reshape(len(temperatures), -1)
+    design = np.column_stack((np.ones_like(temperatures), temperatures))
+    coefficients, *_ = np.linalg.lstsq(design, flat, rcond=None)
+    residual = flat - design @ coefficients
+    shape = values.shape[1:]
+    return (coefficients[0].reshape(shape), coefficients[1].reshape(shape),
+            float(np.max(np.abs(residual))) if residual.size else 0.0)
+
+
+class TemperatureDependentQuadraticPhase:
+    """
+    A single phase described by a multicomponent quadratic Gibbs free energy
+    whose parameters are linear in temperature:
+
+    ``G(c, T) = 0.5 * (c - c_ref(T)).T @ A(T) @ (c - c_ref(T))
+    + B(T).T @ (c - c_ref(T)) + C(T)``
+
+    with ``A(T) = A + A1 * T``, ``B(T) = B + B1 * T``, ``C(T) = C + C1 * T`` and
+    ``c_ref(T) = c_ref + c_ref_1 * T`` (T absolute, in K). This is the form read
+    by AMMBER-PRISMS-PF's ``TemperatureDependentQuadraticSystem``.
+    """
+
+    def __init__(self, name, A, B, C, c_ref, A1=None, B1=None, C1=0.0, c_ref_1=None):
+        """
+        Parameters
+        ----------
+        name : str
+            Name of the phase.
+        A, A1 : array_like, shape (n_indep, n_indep)
+            Symmetric curvature matrix at T = 0 and its temperature slope
+            (A1 defaults to zero).
+        B, B1 : array_like, shape (n_indep,)
+            Linear coefficients at T = 0 and their temperature slope.
+        C, C1 : float
+            Free energy at c_ref at T = 0 and its temperature slope.
+        c_ref, c_ref_1 : array_like, shape (n_indep,)
+            Reference composition at T = 0 and its temperature slope.
+        """
+        A = np.asarray(A, dtype=float)
+        if A.ndim != 2 or A.shape[0] == 0 or A.shape[0] != A.shape[1]:
+            raise ValueError("A must be a non-empty square matrix")
+        n = A.shape[0]
+        A1 = np.zeros((n, n)) if A1 is None else np.asarray(A1, dtype=float)
+        B1 = np.zeros(n) if B1 is None else B1
+        c_ref_1 = np.zeros(n) if c_ref_1 is None else c_ref_1
+        for label, matrix in (("A", A), ("A1", A1)):
+            if matrix.shape != (n, n):
+                raise ValueError(f"{label} must have shape ({n}, {n})")
+            if not np.allclose(matrix, matrix.T, rtol=1e-12, atol=0.0):
+                raise ValueError(f"{label} must be symmetric")
+        self.name = name
+        self.n_indep = n
+        self.A = 0.5 * (A + A.T)
+        self.A1 = 0.5 * (A1 + A1.T)
+        self.B = self._vector(B, "B")
+        self.B1 = self._vector(B1, "B1")
+        self.c_ref = self._vector(c_ref, "c_ref")
+        self.c_ref_1 = self._vector(c_ref_1, "c_ref_1")
+        self.C = float(C)
+        self.C1 = float(C1)
+        self.fit_residuals = None
+
+    def _vector(self, value, label):
+        value = np.asarray(value, dtype=float).reshape(-1).copy()
+        if value.size != self.n_indep:
+            raise ValueError(f"{label} must contain {self.n_indep} values")
+        return value
+
+    @classmethod
+    def from_isothermal(cls, phases):
+        """
+        Fit each parameter as a line in T, by least squares, to isothermal
+        quadratic fits of one phase at several temperatures.
+
+        The largest deviation of each parameter's samples from its line is
+        stored in ``fit_residuals`` (a dict with keys "A", "B", "C", "c_ref").
+
+        Parameters
+        ----------
+        phases : list of IsothermalQuadraticPhase
+            The phase at two or more distinct temperatures (each phase's ``T``).
+
+        Returns
+        -------
+        TemperatureDependentQuadraticPhase
+        """
+        phases = list(phases)
+        if not phases or not all(isinstance(p, IsothermalQuadraticPhase) for p in phases):
+            raise TypeError("phases must be a non-empty list of IsothermalQuadraticPhase")
+        temperatures = np.array([p.T for p in phases], dtype=float)
+        if len(np.unique(temperatures)) < 2:
+            raise ValueError("phases must cover at least two distinct temperatures")
+        n_indep = {p.n_indep for p in phases}
+        if len(n_indep) != 1:
+            raise ValueError("phases must all have the same number of independent components")
+
+        A, A1, res_A = _linear_fit_in_T(temperatures, [p.A for p in phases])
+        B, B1, res_B = _linear_fit_in_T(temperatures, [p.B for p in phases])
+        C, C1, res_C = _linear_fit_in_T(temperatures, [p.C for p in phases])
+        c_ref, c_ref_1, res_c = _linear_fit_in_T(temperatures, [p.c_ref for p in phases])
+        phase = cls(phases[0].name, A, B, float(C), c_ref, A1=A1, B1=B1, C1=float(C1),
+                    c_ref_1=c_ref_1)
+        phase.fit_residuals = {"A": res_A, "B": res_B, "C": res_C, "c_ref": res_c}
+
+        T_min, T_max = temperatures.min(), temperatures.max()
+        for T in (T_min, T_max):
+            if not phase.is_positive_definite(T):
+                warnings.warn(
+                    f"phase {phase.name!r}: A(T) is not positive definite at T={T:g}",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        return phase
+
+    def get_A(self, T):
+        return self.A + self.A1 * T
+
+    def get_B(self, T):
+        return self.B + self.B1 * T
+
+    def get_C(self, T):
+        return self.C + self.C1 * T
+
+    def get_c_ref(self, T):
+        return self.c_ref + self.c_ref_1 * T
+
+    def is_positive_definite(self, T):
+        """
+        Whether A(T) is positive definite. Since A(T) is linear in T, it is
+        positive definite on a whole interval if it is at both ends.
+        """
+        return bool(np.all(np.linalg.eigvalsh(self.get_A(T)) > 0))
+
+    def at_temperature(self, T):
+        """The phase at temperature T, as an IsothermalQuadraticPhase."""
+        return IsothermalQuadraticPhase(
+            self.name, self.get_A(T), self.get_B(T), self.get_C(T), self.get_c_ref(T), T=T
+        )
+
+    def free_energy(self, c, T):
+        """
+        Free energy at composition(s) c and temperature T (a scalar). Accepts
+        compositions as for ``IsothermalQuadraticPhase.free_energy``.
+        """
+        return self.at_temperature(T).free_energy(c)
+
+
+class TemperatureDependentQuadraticSystem:
+    """
+    A set of multicomponent quadratic phases with parameters linear in
+    temperature (see ``TemperatureDependentQuadraticPhase``).
+    """
+
+    def __init__(self, components=None, solution_component="", phases=None):
+        """
+        Parameters
+        ----------
+        components : list of str
+            Names of the independent composition components.
+        solution_component : str
+            Name of the solvent / dependent component.
+        phases : dict, optional
+            Mapping from phase names to ``TemperatureDependentQuadraticPhase``.
+        """
+        self.components = list(components) if components is not None else []
+        self.solution_component = solution_component
+        self.phases = dict(phases) if phases is not None else {}
+
+    @classmethod
+    def from_isothermal(cls, systems):
+        """
+        Fit every phase's parameters as lines in T to isothermal quadratic
+        systems at several temperatures (for example one
+        ``IsothermalQuadraticSystem.from_discrete`` fit per temperature).
+
+        Phases are matched by name, so each system must contain the same
+        phases, and all must share components and solvent.
+
+        Parameters
+        ----------
+        systems : list of IsothermalQuadraticSystem
+            Fits at two or more distinct temperatures (each system's ``T``).
+
+        Returns
+        -------
+        TemperatureDependentQuadraticSystem
+        """
+        systems = list(systems)
+        if not systems or not all(isinstance(s, IsothermalQuadraticSystem) for s in systems):
+            raise TypeError("systems must be a non-empty list of IsothermalQuadraticSystem")
+        first = systems[0]
+        for s in systems[1:]:
+            if list(s.components) != list(first.components) or s.solution_component != first.solution_component:
+                raise ValueError("systems must share components and solution_component")
+            if set(s.phases) != set(first.phases):
+                raise ValueError(
+                    f"systems must contain the same phases; T={first.T:g} has {sorted(first.phases)} "
+                    f"but T={s.T:g} has {sorted(s.phases)}"
+                )
+        for s in systems:
+            for name, phase in s.phases.items():
+                if phase.T != s.T:
+                    raise ValueError(
+                        f"phase {name!r} has T={phase.T:g} in a system with T={s.T:g}"
+                    )
+        phases = {
+            name: TemperatureDependentQuadraticPhase.from_isothermal(
+                [s.phases[name] for s in systems]
+            )
+            for name in first.phases
+        }
+        return cls(first.components, first.solution_component, phases)
+
+    def add_phase(self, phase):
+        """Add a TemperatureDependentQuadraticPhase, keyed by its name."""
+        if not isinstance(phase, TemperatureDependentQuadraticPhase):
+            raise TypeError("phase must be a TemperatureDependentQuadraticPhase")
+        expected = len(self.components) or phase.n_indep
+        if phase.n_indep != expected:
+            raise ValueError(
+                f"phase {phase.name!r} has {phase.n_indep} independent components; expected {expected}"
+            )
+        self.phases[phase.name] = phase
+
+    def at_temperature(self, T):
+        """The system at temperature T, as an IsothermalQuadraticSystem."""
+        return IsothermalQuadraticSystem(
+            components=self.components,
+            solution_component=self.solution_component,
+            phases={name: phase.at_temperature(T) for name, phase in self.phases.items()},
+            T=T,
+        )
+
+    def add_to_dict(
+        self,
+        system_dict,
+        add_templates=False,
+        c0=None,
+        Vm=None,
+        convert_to_volumetric_energy=True,
+    ):
+        """
+        Write this system's parameters into an AMMBER-PRISMS-PF dict for
+        ``TemperatureDependentQuadraticSystem``.
+
+        Each phase gets ``A``, ``A1``, ``B``, ``B1``, ``C``, ``C1``, ``c_ref`` and
+        ``c_ref_1`` (parameter = value + value_1 * T). Everything else behaves as
+        in ``IsothermalQuadraticSystem.add_to_dict``: phases are keyed by name,
+        ``phase_order`` is kept and extended, and other entries are preserved.
+        Templates additionally include each phase's activation energy matrix
+        ``Q`` (for ``D * exp(-Q / RT)``) and the system's ``mu_int_Q``.
+
+        Parameters
+        ----------
+        system_dict : dict
+            Dictionary to update in place.
+        add_templates : bool
+            Add missing kinetic parameters and system-level template fields.
+        c0 : dict, optional
+            Mapping from phase names to initial composition vectors, used only
+            when adding templates.
+        Vm : float, optional
+            Molar volume for the system template.
+        convert_to_volumetric_energy : bool
+            Value for ``convert_fractional_to_volumetric_energy``.
+
+        Returns
+        -------
+        dict
+            The updated ``system_dict``.
+        """
+        phase_values = {
+            name: {
+                "c_ref": phase.c_ref.tolist(),
+                "c_ref_1": phase.c_ref_1.tolist(),
+                "A": phase.A.tolist(),
+                "A1": phase.A1.tolist(),
+                "B": phase.B.tolist(),
+                "B1": phase.B1.tolist(),
+                "C": phase.C,
+                "C1": phase.C1,
+            }
+            for name, phase in self.phases.items()
+        }
+        n_indep = {name: phase.n_indep for name, phase in self.phases.items()}
+        return _write_system_dict(
+            system_dict, self.components, self.solution_component, phase_values,
+            n_indep, add_templates, c0, Vm, convert_to_volumetric_energy,
+            phase_templates=("D", "Q"), phase_matrix_keys=("sigma", "mu_int", "mu_int_Q"),
+        )
