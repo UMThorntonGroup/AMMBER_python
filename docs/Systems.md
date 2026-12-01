@@ -261,6 +261,79 @@ an existing `sigma` or `mu_int` does not match its length. With
 template values are not overwritten. The `c0` argument maps phase names to
 initial composition vectors.
 
+## Temperature-dependent quadratic systems
+
+`TemperatureDependentQuadraticPhase` and `TemperatureDependentQuadraticSystem`
+describe quadratic phases whose parameters are linear in the absolute
+temperature T:
+
+```text
+G(c, T) = 0.5 (c - c_ref(T))^T A(T) (c - c_ref(T)) + B(T)^T (c - c_ref(T)) + C(T)
+
+A(T) = A + A1 T      B(T) = B + B1 T      C(T) = C + C1 T      c_ref(T) = c_ref + c_ref_1 T
+```
+
+This is the form read by AMMBER-PRISMS-PF's
+`TemperatureDependentQuadraticSystem`, for example for directional
+solidification in a temperature gradient.
+
+The usual way to build one is to fit isothermal systems at several
+temperatures, the same way at each, and fit every parameter as a line in T:
+
+```python
+from pycalphad import Database
+from ammber.Systems import (
+    IsothermalDiscreteSystem,
+    IsothermalQuadraticSystem,
+    TemperatureDependentQuadraticSystem,
+)
+
+db = Database("test/databases/AlCu.TDB")
+x = [0.15]
+
+fits = []
+for T in (700.0, 750.0, 800.0):
+    discrete = IsothermalDiscreteSystem()
+    discrete.fromTDB(db, ["CU"], "AL", T, phase_list=["FCC_A1", "AL2CU"])
+    equilibrium = discrete.get_equilibrium(x)
+    data = discrete.mask_near_equilibrium(x, xdist=0.02)
+    fits.append(IsothermalQuadraticSystem().from_discrete(data, equilibrium=equilibrium))
+
+system = TemperatureDependentQuadraticSystem.from_isothermal(fits)
+system.phases["AL2CU"].fit_residuals   # largest deviation from each line
+system.at_temperature(725.0)           # an IsothermalQuadraticSystem
+system.phases["AL2CU"].free_energy([0.33], 725.0)
+```
+
+`from_isothermal` matches phases by name, so every isothermal fit must contain
+the same phases (including miscibility-gap labels such as `FCC_A1_0`); it
+raises `ValueError` otherwise. It needs at least two temperatures, fits by
+least squares when given more, and stores each parameter's largest deviation
+from its line in `fit_residuals`. It warns if `A(T)` is not positive definite
+at the lowest or highest temperature; since `A(T)` is linear in T, being
+positive definite at both ends means it is positive definite in between
+(`is_positive_definite(T)` checks one temperature).
+
+How good is a line? A phase's Gibbs energy is curved in T
+(d²G/dT² = -Cp/T), so `C(T)` can miss the absolute energy by tens of J/mol
+over a 100 K range, and compositions that follow a solvus (which moves roughly
+exponentially with T) are only approximately linear. Most of the energy
+error is common to all phases, though, and cancels in equilibria and driving
+forces. For FCC_A1 + AL2CU fitted at 700, 750 and 800 K, the system at 725 K
+reproduces a direct fit's equilibrium compositions to one grid step and the
+energy difference between the phases to about 1.5 J/mol, while each phase's
+absolute G is off by about 20-30 J/mol. Use more temperatures to see the
+curvature in `fit_residuals`, and a narrower range if it matters.
+
+`add_to_dict` writes each phase's `A`, `A1`, `B`, `B1`, `C`, `C1`, `c_ref` and
+`c_ref_1`, and otherwise behaves like `IsothermalQuadraticSystem.add_to_dict`
+(phases keyed by name, `phase_order` kept, other entries preserved). With
+`add_templates=True` it also adds the placeholders AMMBER-PRISMS-PF's
+temperature-dependent system reads: each phase's activation-energy matrix `Q`
+(diffusivity `D exp(-Q / RT)`) and the system's `mu_int_Q` (interface mobility
+`mu_int exp(-mu_int_Q / RT)`), alongside `D`, `c0`, `sigma`, `mu_int`,
+`l_int`, `Vm`, `order_parameters` and `dimensions`.
+
 ## Ternary example
 
 The repository includes a complete discrete ternary equilibrium and
