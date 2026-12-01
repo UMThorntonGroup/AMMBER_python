@@ -691,9 +691,12 @@ class Binary2ndOrderPhase:
         kwell_data = np.array([sample.kwell for sample in isothermal_samples])
         cmin_data = np.array([sample.cmin for sample in isothermal_samples])
         self.Tref = Tdata[0]
-        self.fmin, self.dfmin = np.polyfit(Tdata, fmin_data, 1)
-        self.kwell, self.dkwell = np.polyfit(Tdata, kwell_data, 1)
-        self.cmin, self.dcmin = np.polyfit(Tdata, cmin_data, 1)
+        # Fit against T - Tref so the intercepts are the values at Tref;
+        # np.polyfit returns the highest power first: [slope, intercept]
+        dT = Tdata - self.Tref
+        self.dfmin, self.fmin = np.polyfit(dT, fmin_data, 1)
+        self.dkwell, self.kwell = np.polyfit(dT, kwell_data, 1)
+        self.dcmin, self.cmin = np.polyfit(dT, cmin_data, 1)
 
     def change_Tref(self, Tref):
         """
