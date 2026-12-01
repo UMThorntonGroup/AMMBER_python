@@ -18,6 +18,9 @@ For multicomponent discrete and quadratic phase/system APIs, including
 equilibrium and fitting examples, see the
 [Systems.py user guide](docs/Systems.md).
 
+To have an AI assistant such as Claude run the fitting pipeline for you
+(`pip install 'ammber[mcp]'`), see the [MCP server guide](docs/MCP.md).
+
 ### Install:
 
 To install the AMMBER Python package, you can use `pip`. First, ensure your `pip` is up to date:
