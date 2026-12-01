@@ -1,0 +1,74 @@
+# Fitting quadratic free energies with ammber
+
+How to get parabolic free energies from a CALPHAD database that reproduce its
+equilibrium, using the ammber MCP tools. The recommendations come from fitting
+the Al-Ag-Cu ternary eutectic and comparing simple fits against a full
+reference pipeline.
+
+## The model
+
+Each phase gets
+
+    G(c) = 0.5 (c - c_ref) . A . (c - c_ref) + B . (c - c_ref) + C
+
+with c the mole fractions of the independent components (the solvent is the
+remainder) and G in J/mol of atoms. A must be positive definite for the
+phase-field model.
+
+All phases are fitted against one common tangent plane, the equilibrium plane
+at a chosen overall composition x. For a phase in equilibrium at x, c_ref is
+its equilibrium composition and B is the plane's slope, so the fitted system
+reproduces the database's equilibrium exactly there. For a metastable phase
+(for example an undercooled liquid), B is the same slope and C - plane(c_ref)
+is its driving force.
+
+## Workflow
+
+1. `load_database` the TDB.
+2. `sample_system` at the fit temperature, listing only the phases you need.
+   Run it with `dry_run=true` first: phases with many sublattices are
+   coarsened to stay under `max_points_per_phase`, and the dry run shows it.
+3. `equilibrium` at x to confirm the expected phases are present.
+4. `fit_quadratic` at x. List phases that are not in equilibrium at x (such
+   as the liquid below the eutectic temperature) in `metastable_phases`.
+5. `check_fit`, then fix anything under `problems`.
+6. `export_prisms_json`, then add the kinetic and interface parameters (see
+   the PRISMS-PF JSON resource).
+
+## Recommendations
+
+- **Grid n = 400** (the default). The site-fraction grid gives even
+  composition coverage, so fits are reproducible. A single-sublattice ternary
+  phase then has (n+1)(n+2)/2 = 80,601 points, under the default
+  `max_points_per_phase` of 100,000; phases with several sublattices are
+  coarsened, which the dry run reports.
+- **select = "mask"** (the default). It fits the sampled points themselves.
+  "resample" interpolates linearly onto a regular grid first, and linear
+  interpolation of a convex function overestimates curvature, so resampled
+  fits come out too stiff. "resample" also needs at least two independent
+  components.
+- **xdist = 0.005** (the default). A small radius keeps the quadratic close to
+  the database near c_ref, where the phase-field model spends its time. With
+  n = 400 this still leaves several points per phase. On Al-Ag-Cu, mask with
+  radius 0.005 matched the full reference pipeline's curvatures to about 2%
+  for the liquid, FCC_A1 and HCP_A3 and 14% for THETA, and reproduced the
+  liquid driving force (29.2 J/mol at 2 K undercooling).
+- **Smaller radius for steep phases.** A phase whose equilibrium composition
+  sits next to a site-fraction limit (for example THETA, Al2Cu, near y_Ag = 0)
+  has a logarithmic G there that no quadratic follows over a wide radius. Use
+  `xdist_per_phase` to give it a smaller radius, and expect larger curvature.
+- **Read the fit report.** `max_error` and `rms_error` are against the fit
+  points; `A_eigenvalues` show stiffness (very stiff phases need small time
+  steps in the phase-field model); `positive_definite` must be true.
+- **Trust check_fit, not the fit errors alone.** It solves the fitted
+  system's common tangent independently and compares compositions, phase
+  fractions and the margin of every other phase above the plane with the
+  sampled data. A negative margin means a phase that should be metastable
+  would appear.
+
+## Memory and time
+
+Sampling cost grows with the number of site-fraction points, which grows
+quickly with the number of sublattices and constituents. The server sizes
+every request before computing it and refuses requests over its limits; use
+`list_objects` and `drop` to free sampled systems you no longer need.

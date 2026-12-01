@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 
 from ammber.Systems import IsothermalDiscreteSystem, _grid_divisions, _grid_points
 
-from . import pipeline
+from . import guides, pipeline
 from .registry import Registry
 from .workspace import Workspace
 
@@ -48,6 +48,11 @@ Workflow:
 6. export_prisms_json: write the AMMBER-PRISMS-PF system JSON. Merging into an
    existing file keeps its other parameters (D, sigma, ...).
 Use list_objects to see what is held and drop to free memory.
+
+Resources: ammber://guide/fitting (recommendations), ammber://format/prisms-json
+(the output format and the parameters to add), ammber://api/systems (the
+underlying Python API). The fit_eutectic prompt runs the whole workflow for a
+eutectic.
 """
 
 TDB_SUFFIXES = {".tdb"}
@@ -391,6 +396,7 @@ def build_server(root=".", limits=None):
         return result
 
     _register_pipeline_tools(server, workspace, registry, limits, compute_lock)
+    _register_guides(server)
 
     @server.tool()
     def list_objects() -> ObjectList:
@@ -532,6 +538,46 @@ def _register_pipeline_tools(server, workspace, registry, limits, compute_lock):
                                          add_templates, convert_to_volumetric_energy, limits.max_tdb_bytes),
             "export_prisms_json",
         )
+
+
+def _register_guides(server):
+    """Register the documentation resources and the fit_eutectic prompt."""
+
+    @server.resource("ammber://guide/fitting", name="fitting-guide", title="Fitting guide",
+                     description="Workflow and recommendations for fitting quadratic free energies",
+                     mime_type="text/markdown")
+    def fitting_guide() -> str:
+        return guides.read_text("fitting_guide.md")
+
+    @server.resource("ammber://format/prisms-json", name="prisms-json-format", title="PRISMS-PF system JSON",
+                     description="Layout of the AMMBER-PRISMS-PF system JSON: what the fit writes "
+                                 "and what must be added",
+                     mime_type="text/markdown")
+    def prisms_json_format() -> str:
+        return guides.read_text("prisms_json.md")
+
+    @server.resource("ammber://api/systems", name="systems-api", title="ammber.Systems API",
+                     description="Classes and methods of ammber.Systems, from the installed docstrings",
+                     mime_type="text/markdown")
+    def systems_api() -> str:
+        return guides.api_reference()
+
+    @server.prompt(name="fit_eutectic", title="Fit a eutectic",
+                   description="Fit parabolic free energies for a eutectic below its eutectic temperature, "
+                               "check them and export the PRISMS-PF JSON")
+    def fit_eutectic(
+        database: Annotated[str, Field(description="TDB path in the workspace, e.g. Ag-Al-Cu.TDB")],
+        components: Annotated[str, Field(description="independent components, e.g. AG, CU")],
+        solution_component: Annotated[str, Field(description="solvent element, e.g. AL")],
+        eutectic_composition: Annotated[str, Field(
+            description='eutectic liquid composition, e.g. {"AG": 0.1823, "CU": 0.1276}')],
+        temperature: Annotated[str, Field(description="fit temperature in K, a little below the eutectic")],
+        liquid_phase: Annotated[str, Field(description="name of the liquid phase")] = "LIQUID",
+        solid_phases: Annotated[str, Field(description="the solid phases, e.g. FCC_A1, HCP_A3, THETA")] = "",
+        output: Annotated[str, Field(description="output JSON path in the workspace")] = "system.json",
+    ) -> str:
+        return guides.fit_eutectic_prompt(database, components, solution_component, eutectic_composition,
+                                          temperature, liquid_phase, solid_phases, output)
 
 
 def _check_limits(limits):

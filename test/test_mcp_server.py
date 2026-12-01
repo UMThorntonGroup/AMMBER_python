@@ -366,6 +366,48 @@ def test_fit_resample_and_per_phase_radius(workspace):
     assert check.structured_content["problems"] == []
 
 
+# ---------------------------------------------------------------------------
+# Resources and prompts
+# ---------------------------------------------------------------------------
+
+
+def test_resources(workspace):
+    async def go():
+        async with Client(build_server(workspace)) as client:
+            listed = {str(r.uri): r for r in (await client.list_resources()).resources}
+            texts = {uri: (await client.read_resource(uri)).contents[0].text for uri in listed}
+            return listed, texts
+    listed, texts = asyncio.run(go())
+    assert set(listed) == {"ammber://guide/fitting", "ammber://format/prisms-json", "ammber://api/systems"}
+    assert all(r.mime_type == "text/markdown" for r in listed.values())
+    assert "## Recommendations" in texts["ammber://guide/fitting"]
+    assert "## Fields to add" in texts["ammber://format/prisms-json"]
+    assert "### IsothermalQuadraticSystem.add_to_dict(" in texts["ammber://api/systems"]
+
+
+def test_fit_eutectic_prompt(workspace):
+    args = {"database": "AlCu.TDB", "components": "CU", "solution_component": "AL",
+            "eutectic_composition": '{"CU": 0.17}', "temperature": "815"}
+
+    async def go():
+        async with Client(build_server(workspace)) as client:
+            prompts = {p.name: p for p in (await client.list_prompts()).prompts}
+            message = (await client.get_prompt("fit_eutectic", args)).messages[0]
+            try:
+                await client.get_prompt("fit_eutectic", {"database": "AlCu.TDB"})
+                missing_arg_error = None
+            except Exception as exc:
+                missing_arg_error = exc
+            return prompts, message, missing_arg_error
+    prompts, message, missing_arg_error = asyncio.run(go())
+    required = {a.name for a in prompts["fit_eutectic"].arguments if a.required}
+    assert required == {"database", "components", "solution_component", "eutectic_composition", "temperature"}
+    assert message.role == "user"
+    assert 'load_database("AlCu.TDB")' in message.content.text
+    assert '{"LIQUID": null}' in message.content.text and '"system.json"' in message.content.text
+    assert missing_arg_error is not None
+
+
 def test_stdio_entry_point(workspace):
     params = StdioServerParameters(
         command=sys.executable, args=["-m", "ammber.mcp_server", "--root", str(workspace)]
