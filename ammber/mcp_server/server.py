@@ -8,7 +8,7 @@ ammber-mcp command (cli.py) builds one and runs it over stdio.
 import functools
 import warnings
 from dataclasses import dataclass
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import anyio
 import anyio.to_thread
@@ -21,19 +21,33 @@ from pydantic import BaseModel, Field
 
 from ammber.Systems import IsothermalDiscreteSystem, _grid_divisions, _grid_points
 
+from . import pipeline
 from .registry import Registry
 from .workspace import Workspace
 
 INSTRUCTIONS = """\
 ammber fits parabolic (quadratic) free energies to CALPHAD databases for
 phase-field models. Objects live in server memory and are passed between tools
-by ID: databases are "db_N", sampled systems "sys_N".
+by ID: databases are "db_N", sampled systems "sys_N", fits "fit_N".
+Compositions are objects of independent-component mole fractions, e.g.
+{"AG": 0.18, "CU": 0.14}; the solvent is the remainder. Energies are J/mol.
 
-Workflow: load_database (a .tdb file inside the workspace) -> sample_system
-(samples every phase on a grid of its site fractions at one temperature).
-Run sample_system with dry_run=true first to see the number of points it would
-compute; sampling is limited in size. Use list_objects to see what is held and
-drop to free memory.
+Workflow:
+1. load_database: a .tdb file inside the workspace.
+2. sample_system: every phase on a grid of its site fractions at one
+   temperature. Run it with dry_run=true first to see how many points it
+   would compute; sampling is limited in size.
+3. equilibrium: phases, fractions and chemical potentials at a composition.
+4. fit_quadratic: quadratic free energies around the equilibrium at x. For a
+   phase not in equilibrium there (e.g. an undercooled liquid), list it in
+   metastable_phases. Use select="mask" and a small xdist (0.005 is a good
+   start with n=400); use a smaller per-phase radius for phases whose G is
+   steep near a site-fraction limit.
+5. check_fit: confirm the fit reproduces the sampled equilibrium and driving
+   forces; fix anything listed in "problems" before exporting.
+6. export_prisms_json: write the AMMBER-PRISMS-PF system JSON. Merging into an
+   existing file keeps its other parameters (D, sigma, ...).
+Use list_objects to see what is held and drop to free memory.
 """
 
 TDB_SUFFIXES = {".tdb"}
@@ -376,9 +390,11 @@ def build_server(root=".", limits=None):
         )
         return result
 
+    _register_pipeline_tools(server, workspace, registry, limits, compute_lock)
+
     @server.tool()
     def list_objects() -> ObjectList:
-        """List the databases and systems held in server memory."""
+        """List the databases, sampled systems and fits held in server memory."""
         entries = registry.entries()
         return ObjectList(
             objects=[ObjectInfo(id=e.id, kind=e.kind, points=e.points, summary=e.summary) for e in entries],
@@ -399,6 +415,123 @@ def build_server(root=".", limits=None):
     server.ammber_registry = registry
     server.ammber_limits = limits
     return server
+
+
+async def _run_locked(lock, fn, what):
+    """Run fn in a worker thread, one job at a time, turning failures into ToolErrors."""
+    async with lock:
+        try:
+            return await anyio.to_thread.run_sync(fn)
+        except ToolError:
+            raise
+        except Exception as exc:
+            raise ToolError(f"{what} failed: {type(exc).__name__}: {exc}")
+
+
+Composition = Annotated[
+    dict[str, float],
+    Field(description='mole fraction of each independent component, e.g. {"AG": 0.18, "CU": 0.14}; '
+                      "the solvent is the remainder"),
+]
+
+
+def _register_pipeline_tools(server, workspace, registry, limits, compute_lock):
+    """Register equilibrium, fit_quadratic, check_fit and export_prisms_json."""
+
+    @server.tool()
+    async def equilibrium(
+        sys_id: Annotated[str, Field(description="ID from sample_system")],
+        x: Composition,
+    ) -> pipeline.EquilibriumResult:
+        """
+        Equilibrium of a sampled system at overall composition x, from the lower
+        convex hull: the phases present with their fractions and compositions,
+        and the common tangent plane (chemical potentials).
+        """
+        system = registry.get(sys_id, "discrete_system")
+        return await _run_locked(compute_lock, lambda: pipeline.equilibrium_impl(system, sys_id, x),
+                                 "equilibrium")
+
+    @server.tool()
+    async def fit_quadratic(
+        sys_id: Annotated[str, Field(description="ID from sample_system")],
+        x: Annotated[dict[str, float], Field(
+            description="overall composition whose equilibrium sets the tangent plane, "
+                        'e.g. the eutectic liquid {"AG": 0.1823, "CU": 0.1276}')],
+        xdist: Annotated[float, Field(
+            gt=0, le=0.5, description="fit radius (mole fraction, solvent included) around each phase")] = 0.005,
+        select: Annotated[Literal["mask", "resample"], Field(
+            description='"mask" fits the sampled points themselves (recommended); '
+                        '"resample" interpolates onto a regular grid first, which overestimates curvature')] = "mask",
+        xdist_per_phase: Annotated[dict[str, float] | None, Field(
+            description="fit radius for particular phases (by sampled phase name), "
+                        'e.g. {"THETA": 0.003} for a phase whose G is steep near a site-fraction limit')] = None,
+        metastable_phases: Annotated[dict[str, dict[str, float] | None] | None, Field(
+            description="phases to fit that are not in equilibrium at x, each near the given composition "
+                        '(null: near x), e.g. {"LIQUID": null} for a liquid below the eutectic temperature')] = None,
+        npts: Annotated[int, Field(ge=2, le=201, description='grid points per axis for select="resample"')] = 21,
+    ) -> pipeline.FitResult:
+        """
+        Fit a quadratic free energy G = 0.5 (c - c_ref) A (c - c_ref) + B (c - c_ref) + C
+        to each phase in equilibrium at x (near its equilibrium composition) and to
+        each metastable phase given, all sharing the equilibrium tangent plane.
+        Returns a fit ID, the coefficients and the fit errors.
+        """
+        system = registry.get(sys_id, "discrete_system")
+        record, result = await _run_locked(
+            compute_lock,
+            lambda: pipeline.fit_quadratic_impl(system, sys_id, x, xdist, select, xdist_per_phase,
+                                                metastable_phases, npts),
+            "fit_quadratic",
+        )
+        result.fit_id = registry.add("quadratic_system", record, {
+            "sys_id": sys_id, "x": result.x, "select": select, "phases": list(result.phases),
+        })
+        return result
+
+    @server.tool()
+    async def check_fit(
+        fit_id: Annotated[str, Field(description="ID from fit_quadratic")],
+    ) -> pipeline.CheckResult:
+        """
+        Check a fit against the sampled data at the fit composition: solve the
+        fitted quadratics' common tangent and compare phase compositions,
+        fractions and the tangent slope with the sampled equilibrium, and how far
+        every other phase lies above the tangent plane (e.g. a metastable liquid's
+        driving force). "problems" is empty when the fit is consistent.
+        """
+        record = registry.get(fit_id, "quadratic_system")
+        return await _run_locked(compute_lock, lambda: pipeline.check_fit_impl(record, fit_id), "check_fit")
+
+    @server.tool()
+    async def export_prisms_json(
+        fit_id: Annotated[str, Field(description="ID from fit_quadratic")],
+        path: Annotated[str, Field(description="output .json path, relative to the workspace root")],
+        merge: Annotated[bool, Field(
+            description="if the file exists, update its fitted values (c_ref, A, B, C) and keep everything "
+                        "else, such as D, sigma and existing phases")] = True,
+        overwrite: Annotated[bool, Field(description="if the file exists and merge is false, replace it")] = False,
+        phase_order: Annotated[list[str] | None, Field(
+            description="order of the phase-indexed matrices (sigma, mu_int); must list every phase once")] = None,
+        rename: Annotated[dict[str, str] | None, Field(
+            description='new names for fitted phases, e.g. {"FCC_A1": "FCC_A1_0"} to match an existing file')] = None,
+        add_templates: Annotated[bool, Field(
+            description="add placeholder (-1) entries for parameters the fit does not give "
+                        "(D, c0, sigma, mu_int, l_int, Vm, dimensions)")] = False,
+        convert_to_volumetric_energy: Annotated[bool, Field(
+            description="value of convert_fractional_to_volumetric_energy")] = True,
+    ) -> pipeline.ExportResult:
+        """
+        Write a fit as AMMBER-PRISMS-PF system JSON: "phases" keyed by phase name
+        and "phase_order" for the phase-indexed matrices.
+        """
+        record = registry.get(fit_id, "quadratic_system")
+        return await _run_locked(
+            compute_lock,
+            lambda: pipeline.export_impl(record, workspace, path, phase_order, rename, merge, overwrite,
+                                         add_templates, convert_to_volumetric_energy, limits.max_tdb_bytes),
+            "export_prisms_json",
+        )
 
 
 def _check_limits(limits):
