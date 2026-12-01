@@ -79,6 +79,9 @@ ammber-mcp = "ammber.mcp_server.cli:main"
 [tool.setuptools.packages.find]
 include = ["ammber*"]
 
+[tool.setuptools.package-data]
+"ammber.mcp_server" = ["resources/*.md"]
+
 [project.urls]
 Homepage = "https://github.com/UMThorntonGroup/AMMBER_python"
 Repository = "https://github.com/UMThorntonGroup/AMMBER_python"
