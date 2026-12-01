@@ -4,16 +4,19 @@ connected in-process, plus one run of the ammber-mcp entry point over stdio.
 """
 
 import asyncio
+import json
 import shutil
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 pytest.importorskip("mcp")
 
 from mcp import Client, StdioServerParameters  # noqa: E402
 
+from ammber.Systems import IsothermalDiscreteSystem  # noqa: E402
 from ammber.mcp_server.server import Limits, build_server  # noqa: E402
 
 TDB = Path(__file__).parent / "databases" / "AlCu.TDB"
@@ -47,7 +50,8 @@ def test_tools_listed(workspace):
         async with Client(build_server(workspace)) as client:
             return {t.name: t for t in (await client.list_tools()).tools}
     tools = asyncio.run(go())
-    assert set(tools) == {"load_database", "sample_system", "list_objects", "drop"}
+    assert set(tools) == {"load_database", "sample_system", "equilibrium", "fit_quadratic",
+                          "check_fit", "export_prisms_json", "list_objects", "drop"}
     assert tools["sample_system"].input_schema["required"] == [
         "db_id", "components", "solution_component", "temperature"
     ]
@@ -191,6 +195,175 @@ def test_build_server_rejects_bad_root_and_limits(tmp_path):
         build_server(tmp_path / "missing")
     with pytest.raises(ValueError, match="max_n"):
         build_server(tmp_path, Limits(max_n=0))
+
+
+# ---------------------------------------------------------------------------
+# equilibrium, fit_quadratic, check_fit, export_prisms_json
+# ---------------------------------------------------------------------------
+
+ALCU = {"components": ["CU"], "solution_component": "AL", "temperature": 800.0,
+        "phases": ["FCC_A1", "AL2CU", "LIQUID"], "n": 200}
+SAMPLED = [("load_database", {"path": "AlCu.TDB"}), ("sample_system", {"db_id": "db_1", **ALCU})]
+FIT = ("fit_quadratic", {"sys_id": "sys_1", "x": {"CU": 0.15}, "xdist": 0.02,
+                         "metastable_phases": {"LIQUID": None}})
+
+
+def test_equilibrium_two_phase(workspace):
+    *_, result = run(build_server(workspace), SAMPLED + [("equilibrium", {"sys_id": "sys_1", "x": {"cu": 0.15}})])
+    out = result.structured_content
+    phases = {p["name"]: p for p in out["phases"]}
+    assert set(phases) == {"FCC_A1_0", "AL2CU"}
+    assert sum(p["fraction"] for p in phases.values()) == pytest.approx(1.0)
+    # lever rule
+    assert sum(p["fraction"] * p["composition"]["CU"] for p in phases.values()) == pytest.approx(0.15, abs=1e-6)
+    assert phases["FCC_A1_0"]["composition"]["CU"] < 0.05 < 0.3 < phases["AL2CU"]["composition"]["CU"]
+    plane = out["tangent_plane"]
+    mu = plane["chemical_potentials"]
+    assert mu["AL"] == pytest.approx(plane["intercept"])
+    assert mu["CU"] - mu["AL"] == pytest.approx(plane["slope"]["CU"], abs=1e-3)
+    assert len(out["vertices"]) == 2
+
+
+def test_equilibrium_single_phase(workspace):
+    *_, result = run(build_server(workspace), SAMPLED + [("equilibrium", {"sys_id": "sys_1", "x": {"CU": 0.01}})])
+    (phase,) = result.structured_content["phases"]
+    assert phase["name"].startswith("FCC_A1") and phase["fraction"] == pytest.approx(1.0)
+    assert phase["composition"] == {"CU": 0.01}
+
+
+@pytest.mark.parametrize("x, message", [
+    ({"AG": 0.1}, "exactly the components"),
+    ({"CU": 0.1, "AL": 0.9}, "exactly the components"),
+    ({"CU": -0.1}, "non-negative"),
+    ({"CU": 1.5}, "summing to at most 1"),
+])
+def test_equilibrium_rejects_bad_compositions(workspace, x, message):
+    *_, result = run(build_server(workspace), SAMPLED + [("equilibrium", {"sys_id": "sys_1", "x": x})])
+    assert message in error_text(result)
+
+
+def test_fit_check_and_export(workspace):
+    server = build_server(workspace)
+    *_, fit, check, export = run(server, SAMPLED + [
+        FIT,
+        ("check_fit", {"fit_id": "fit_1"}),
+        ("export_prisms_json", {"fit_id": "fit_1", "path": "system.json"}),
+    ])
+    out = fit.structured_content
+    assert out["fit_id"] == "fit_1" and out["warnings"] == []
+    roles = {name: p["role"] for name, p in out["phases"].items()}
+    assert roles == {"FCC_A1_0": "equilibrium", "AL2CU": "equilibrium", "LIQUID": "metastable"}
+    for name, p in out["phases"].items():
+        assert p["positive_definite"] and p["points"] >= 3
+        assert p["A_eigenvalues"][0] > 0
+    assert out["phases"]["FCC_A1_0"]["offset_from_plane"] == pytest.approx(0, abs=1e-6)
+    assert out["phases"]["LIQUID"]["offset_from_plane"] > 0  # liquid is metastable at 800 K
+
+    result = check.structured_content
+    assert result["problems"] == [] and result["converged"]
+    assert result["max_composition_error"] < 1e-6
+    assert set(result["equilibrium_phases"]) == {"FCC_A1_0", "AL2CU"}
+    liquid = result["other_phases"]["LIQUID"]
+    assert liquid["fit"] > 0 and liquid["fit"] == pytest.approx(liquid["tdb"], abs=10)
+
+    written = json.loads((workspace / "system.json").read_text())
+    assert export.structured_content["path"] == "system.json"
+    assert set(written["phases"]) == {"FCC_A1_0", "AL2CU", "LIQUID"}
+    assert written["phase_order"] == export.structured_content["phase_order"]
+    assert written["components"] == ["CU"] and written["solution_component"] == "AL"
+    assert set(written["phases"]["LIQUID"]) == {"c_ref", "A", "B", "C"}
+
+
+def test_export_merges_renames_and_orders(workspace):
+    existing = {"phases": {"LIQUID": {"D": [[2e-9]]}, "FCC": {"D": [[1e-15]]}},
+                "phase_order": ["LIQUID", "FCC"], "sigma": [[0, 0.2], [0.2, 0]]}
+    (workspace / "system.json").write_text(json.dumps(existing))
+    *_, export = run(build_server(workspace), SAMPLED + [
+        FIT,
+        ("export_prisms_json", {"fit_id": "fit_1", "path": "system.json",
+                                "rename": {"FCC_A1_0": "FCC"}, "phase_order": ["AL2CU", "LIQUID", "FCC"]}),
+    ])
+    out = export.structured_content
+    assert out["merged_into_existing"]
+    assert sorted(out["updated_phases"]) == ["FCC", "LIQUID"] and out["added_phases"] == ["AL2CU"]
+    assert any("sigma" in w for w in out["warnings"])  # 2x2 sigma, now 3 phases
+    written = json.loads((workspace / "system.json").read_text())
+    assert written["phase_order"] == ["AL2CU", "LIQUID", "FCC"]
+    assert written["phases"]["LIQUID"]["D"] == [[2e-9]]  # kept
+    assert "A" in written["phases"]["FCC"] and "FCC_A1_0" not in written["phases"]
+    assert written["sigma"] == existing["sigma"]
+
+
+@pytest.mark.parametrize("args, message", [
+    ({"path": "system.json", "merge": False}, "exists"),
+    ({"path": "out.txt"}, "expected one of"),
+    ({"path": "../out.json"}, "outside the workspace root"),
+    ({"path": "nodir/out.json"}, "does not exist"),
+    ({"path": "new.json", "phase_order": ["LIQUID"]}, "exactly once"),
+    ({"path": "new.json", "rename": {"NOPE": "X"}}, "not in the fit"),
+    ({"path": "new.json", "rename": {"LIQUID": "AL2CU"}}, "duplicate"),
+    ({"path": "list.json"}, "does not hold a JSON object"),
+])
+def test_export_rejects(workspace, args, message):
+    (workspace / "system.json").write_text("{}")
+    (workspace / "list.json").write_text("[]")
+    *_, export = run(build_server(workspace), SAMPLED + [FIT, ("export_prisms_json", {"fit_id": "fit_1", **args})])
+    assert message in error_text(export)
+
+
+def test_export_overwrite(workspace):
+    (workspace / "system.json").write_text(json.dumps({"keep": "me"}))
+    *_, export = run(build_server(workspace), SAMPLED + [
+        FIT, ("export_prisms_json", {"fit_id": "fit_1", "path": "system.json", "merge": False, "overwrite": True}),
+    ])
+    assert not export.is_error and not export.structured_content["merged_into_existing"]
+    assert "keep" not in json.loads((workspace / "system.json").read_text())
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"metastable_phases": {"FCC_A1": None}}, "in equilibrium at x"),
+    ({"metastable_phases": {"BCC_A2": None}}, "was not sampled"),
+    ({"xdist_per_phase": {"BCC_A2": 0.01}}, "were not sampled"),
+    ({"xdist_per_phase": {"LIQUID": 0.9}}, "(0, 0.5]"),
+    ({"x": {"CU": 0.15, "AG": 0.1}}, "exactly the components"),
+    ({"sys_id": "db_1"}, "no discrete system with ID 'db_1'"),
+])
+def test_fit_quadratic_rejects(workspace, change, message):
+    args = {**FIT[1], **change}
+    *_, fit = run(build_server(workspace), SAMPLED + [("fit_quadratic", args)])
+    assert message in error_text(fit)
+
+
+def test_fit_resample_needs_two_components(workspace):
+    *_, fit = run(build_server(workspace), SAMPLED + [("fit_quadratic", {**FIT[1], "select": "resample"})])
+    assert "use \"mask\" for a binary" in error_text(fit)
+
+
+def ternary_system():
+    """Two parabolic phases sampled on a composition grid: a two-phase ternary."""
+    xs = np.array([(a, b) for a in np.linspace(0, 1, 101) for b in np.linspace(0, 1, 101) if a + b <= 1])
+    system = IsothermalDiscreteSystem(["B", "C"], "A")
+    for name, center in (("P", [0.2, 0.2]), ("Q", [0.6, 0.3])):
+        d = xs - center
+        system.add_phase(name, xs, 2e4 * np.sum(d**2, axis=1) + 1e4 * d[:, 0] * d[:, 1], T=700.0)
+    return system
+
+
+def test_fit_resample_and_per_phase_radius(workspace):
+    server = build_server(workspace)
+    system = ternary_system()
+    server.ammber_registry.add("discrete_system", system, points=sum(len(p.xdata) for p in system.phases.values()))
+    fit, check = run(server, [
+        ("fit_quadratic", {"sys_id": "sys_1", "x": {"B": 0.4, "C": 0.25}, "select": "resample", "npts": 11,
+                           "xdist": 0.05, "xdist_per_phase": {"Q": 0.03}}),
+        ("check_fit", {"fit_id": "fit_1"}),
+    ])
+    out = fit.structured_content
+    assert out["select"] == "resample" and set(out["phases"]) == {"P", "Q"}
+    assert out["phases"]["P"]["xdist"] == 0.05 and out["phases"]["Q"]["xdist"] == 0.03
+    # the data are exactly quadratic, so the fit recovers them
+    assert out["phases"]["P"]["A_eigenvalues"] == pytest.approx(np.linalg.eigvalsh([[4e4, 1e4], [1e4, 4e4]]), rel=0.05)
+    assert check.structured_content["problems"] == []
 
 
 def test_stdio_entry_point(workspace):

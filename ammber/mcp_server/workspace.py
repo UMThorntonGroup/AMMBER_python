@@ -53,6 +53,22 @@ class Workspace:
             )
         return p
 
+    def output_file(self, path, suffixes):
+        """
+        Resolve a file to write, checking its suffix (case-insensitive) and that
+        its directory exists. The file itself may or may not exist.
+        """
+        p = self.resolve(path)
+        if p.suffix.lower() not in suffixes:
+            raise ToolError(
+                f"{self.display(p)!r} has suffix {p.suffix!r}; expected one of {sorted(suffixes)}"
+            )
+        if not p.parent.is_dir():
+            raise ToolError(f"the directory {self.display(p.parent)!r} does not exist in the workspace")
+        if p.exists() and not p.is_file():
+            raise ToolError(f"{self.display(p)!r} exists and is not a file")
+        return p
+
     def display(self, p):
         """Path relative to the root, for messages and results."""
         return Path(p).relative_to(self.root).as_posix()
