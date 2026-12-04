@@ -72,7 +72,7 @@ pip install numpy scipy pycalphad
 MIT License. Please see [LICENSE](LICENSE.md) for details.
 
 # Acknowledgement 
-This project is made possible by funding from the National Science Foundation (NSF) Award No. OAC-2209423
+This project is made possible by funding from the National Science Foundation (NSF) [Award No. OAC-2209423](https://www.nsf.gov/awardsearch/show-award/?AWD_ID=2209423)
 
 # Links
 [AMMBER_python Repository](https://github.com/UMThorntonGroup/AMMBER_python) <br>
