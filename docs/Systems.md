@@ -320,6 +320,24 @@ at the lowest or highest temperature; since `A(T)` is linear in T, being
 positive definite at both ends means it is positive definite in between
 (`is_positive_definite(T)` checks one temperature).
 
+By default each parameter, `c_ref` included, is fitted as its own line. Since
+`c_ref` enters G quadratically, G(c, T) is then not linear in T at a fixed
+composition, but `c_ref(T)` follows each isotherm's reference (for fits made
+against an equilibrium, its equilibrium composition), and with two isotherms
+fitted the same way, the interpolated system keeps their common-tangent
+structure. Pass `c_ref="mean"` (or a composition) to `from_isothermal` to
+first move every isotherm's reference to one common composition with
+`IsothermalQuadraticPhase.recenter_c_ref`, which does not change its energy:
+then `c_ref_1 = 0`, only `A`, `B` and `C` vary, and G(c, T) is linear in T
+at every composition (with two isotherms, exactly the linear interpolation of
+their energies). For a system, `c_ref` may also be a dict mapping phase names
+to `None`, `"mean"` or a composition:
+
+```python
+system = TemperatureDependentQuadraticSystem.from_isothermal(fits, c_ref="mean")
+system = TemperatureDependentQuadraticSystem.from_isothermal(fits, c_ref={"LIQUID": "mean"})
+```
+
 How good is a line? A phase's Gibbs energy is curved in T
 (d²G/dT² = -Cp/T), so `C(T)` can miss the absolute energy by tens of J/mol
 over a 100 K range, and compositions that follow a solvus (which moves roughly

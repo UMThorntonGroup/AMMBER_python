@@ -230,3 +230,76 @@ def test_alcu_fits_interpolate_between_temperatures():
         return (s.phases[al2cu].free_energy(np.array([0.33]))[0]
                 - s.phases[fcc].free_energy(np.array([0.01]))[0])
     assert energy_difference(interpolated) == pytest.approx(energy_difference(direct), abs=5.0)  # J/mol
+
+
+def two_isotherms(name="P"):
+    """Two isothermal fits of one phase whose c_ref moves with T."""
+    return [
+        IsothermalQuadraticPhase(name, A=[[4e4, 5e3], [5e3, 6e4]], B=[100.0, -50.0], C=-1e4,
+                                 c_ref=[0.10, 0.20], T=700.0),
+        IsothermalQuadraticPhase(name, A=[[3e4, 2e3], [2e3, 5e4]], B=[80.0, -20.0], C=-1.1e4,
+                                 c_ref=[0.14, 0.16], T=800.0),
+    ]
+
+
+@pytest.mark.parametrize("c_ref, expected", [
+    ("mean", [0.12, 0.18]),
+    ([0.3, 0.1], [0.3, 0.1]),
+])
+def test_common_c_ref_interpolates_the_energy_linearly(c_ref, expected):
+    phases = two_isotherms()
+    originals = [(p.c_ref.copy(), p.B.copy(), p.C) for p in phases]
+    fitted = TemperatureDependentQuadraticPhase.from_isothermal(phases, c_ref=c_ref)
+
+    np.testing.assert_allclose(fitted.c_ref, expected)
+    np.testing.assert_allclose(fitted.c_ref_1, 0.0, atol=1e-15)
+    c = np.array([[0.0, 0.0], [0.1, 0.2], [0.14, 0.16], [0.5, 0.3]])
+    # Each isotherm is reproduced exactly, and in between G is their linear interpolation
+    for p in phases:
+        np.testing.assert_allclose(fitted.free_energy(c, p.T), p.free_energy(c), rtol=1e-12)
+    for s in (0.25, 0.5, 0.8):
+        T = 700.0 + 100.0 * s
+        expected_G = (1 - s) * phases[0].free_energy(c) + s * phases[1].free_energy(c)
+        np.testing.assert_allclose(fitted.free_energy(c, T), expected_G, rtol=1e-12)
+    # The input phases are not modified
+    for p, (c0, B0, C0) in zip(phases, originals):
+        np.testing.assert_array_equal(p.c_ref, c0)
+        np.testing.assert_array_equal(p.B, B0)
+        assert p.C == C0
+
+
+def test_default_fits_c_ref_and_is_not_linear_in_the_energy():
+    phases = two_isotherms()
+    fitted = TemperatureDependentQuadraticPhase.from_isothermal(phases)
+    np.testing.assert_allclose(fitted.get_c_ref(700.0), [0.10, 0.20])
+    np.testing.assert_allclose(fitted.get_c_ref(800.0), [0.14, 0.16])
+    c = np.array([[0.0, 0.0], [0.5, 0.3]])
+    interpolated = 0.5 * (phases[0].free_energy(c) + phases[1].free_energy(c))
+    assert np.max(np.abs(fitted.free_energy(c, 750.0) - interpolated)) > 1.0
+
+
+def test_common_c_ref_errors():
+    with pytest.raises(ValueError, match='"mean"'):
+        TemperatureDependentQuadraticPhase.from_isothermal(two_isotherms(), c_ref="median")
+    with pytest.raises(ValueError, match="2 compositions"):
+        TemperatureDependentQuadraticPhase.from_isothermal(two_isotherms(), c_ref=[0.1])
+
+
+def test_system_common_c_ref_per_phase():
+    systems = []
+    for i, T in enumerate((700.0, 800.0)):
+        system = IsothermalQuadraticSystem(["B", "C"], "A", T=T)
+        system.phases["P"] = two_isotherms("P")[i]
+        system.phases["Q"] = two_isotherms("Q")[i]
+        systems.append(system)
+
+    every = TemperatureDependentQuadraticSystem.from_isothermal(systems, c_ref="mean")
+    assert all(np.allclose(p.c_ref_1, 0.0) for p in every.phases.values())
+
+    mixed = TemperatureDependentQuadraticSystem.from_isothermal(systems, c_ref={"P": [0.2, 0.2]})
+    np.testing.assert_allclose(mixed.phases["P"].c_ref, [0.2, 0.2])
+    np.testing.assert_allclose(mixed.phases["P"].c_ref_1, 0.0, atol=1e-15)
+    assert not np.allclose(mixed.phases["Q"].c_ref_1, 0.0)  # Q not listed: fitted
+
+    with pytest.raises(ValueError, match="not in the systems"):
+        TemperatureDependentQuadraticSystem.from_isothermal(systems, c_ref={"R": "mean"})

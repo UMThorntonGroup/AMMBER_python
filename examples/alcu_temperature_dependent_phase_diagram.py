@@ -21,9 +21,12 @@ Only LIQUID, FCC_A1 and AL2CU are included, on the Al-rich side up to Al2Cu.
 
 Usage: python examples/alcu_temperature_dependent_phase_diagram.py [--offsets -50 0 40]
                                                                    [--tangent stable|solids]
-(--offsets: fit temperatures relative to T_e, default -50 0; writes
-examples/alcu_temperature_dependent_phase_diagram.png for the defaults and
-alcu_temperature_dependent_phase_diagram[_<offsets>][_solids-tangent].png otherwise)
+                                                                   [--c-ref fit|mean]
+(--offsets: fit temperatures relative to T_e, default -50 0; --c-ref mean:
+recenter each phase's isotherms to their mean c_ref before fitting the lines;
+writes examples/alcu_temperature_dependent_phase_diagram.png for the defaults
+and alcu_temperature_dependent_phase_diagram[_<offsets>][_solids-tangent][_mean-c-ref].png
+otherwise)
 """
 
 import argparse
@@ -212,6 +215,8 @@ def main():
                         help="fit temperatures relative to T_e (K)")
     parser.add_argument("--tangent", choices=["stable", "solids"], default="stable",
                         help="tangent above T_e: the stable FCC_A1/LIQUID one, or always FCC_A1/AL2CU")
+    parser.add_argument("--c-ref", choices=["fit", "mean"], default="fit",
+                        help="fit c_ref as a line in T, or recenter each phase to the mean c_ref first")
     args = parser.parse_args()
     offsets = sorted(args.offsets)
 
@@ -228,7 +233,8 @@ def main():
     eutectic_centers["LIQUID"] = np.array([x_liquid_e])
     fit_temperatures = [Te + offset for offset in offsets]
     fits = [fit_isotherm(T, Te, eutectic_centers, args.tangent) for T in fit_temperatures]
-    system = TemperatureDependentQuadraticSystem.from_isothermal(fits)
+    system = TemperatureDependentQuadraticSystem.from_isothermal(
+        fits, c_ref=None if args.c_ref == "fit" else "mean")
     for name, phase in system.phases.items():
         A_zero = -phase.A[0, 0] / phase.A1[0, 0] if phase.A1[0, 0] else float("inf")
         print(f"{name}: A = {phase.A[0, 0]:.4g} + {phase.A1[0, 0]:.4g} T (zero at {A_zero:.0f} K), "
@@ -272,8 +278,12 @@ def main():
     ax.set_ylabel("temperature (K)")
     names = [f"{T:.0f} K" + (" (T$_e$)" if offset == 0 else "") for T, offset in zip(fit_temperatures, offsets)]
     listed = " and ".join(names) if len(names) == 2 else ", ".join(names[:-1]) + " and " + names[-1]
-    method = "\n" + r"FCC/$\theta$ tangent at every temperature, liquid fitted about the eutectic" \
-        if args.tangent == "solids" else ""
+    notes = []
+    if args.tangent == "solids":
+        notes.append(r"FCC/$\theta$ tangent at every temperature")
+    if args.c_ref == "mean":
+        notes.append("each phase recentered to its mean c$_{ref}$")
+    method = "\n" + ", ".join(notes) if notes else ""
     ax.set_title(f"Al-Cu: TDB vs quadratic fits at {listed}{method}", fontsize=11)
     ax.grid(color="#e6e6e6", lw=0.6)
     ax.set_axisbelow(True)
@@ -282,6 +292,7 @@ def main():
     ax.legend(loc="upper right", frameon=False, fontsize=9)
     suffix = "" if offsets == [-50.0, 0.0] else "_" + "_".join(f"{o:+g}" for o in offsets)
     suffix += "_solids-tangent" if args.tangent == "solids" else ""
+    suffix += "_mean-c-ref" if args.c_ref == "mean" else ""
     out = HERE / f"alcu_temperature_dependent_phase_diagram{suffix}.png"
     fig.savefig(out, dpi=160)
     print("Saved", out)
