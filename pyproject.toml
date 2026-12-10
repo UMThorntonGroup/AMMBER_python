@@ -80,6 +80,7 @@ ammber-mcp = "ammber.mcp_server.cli:main"
 include = ["ammber*"]
 
 [tool.setuptools.package-data]
+"ammber" = ["guides/*.md"]
 "ammber.mcp_server" = ["resources/*.md"]
 
 [project.urls]

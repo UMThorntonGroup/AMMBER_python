@@ -18,6 +18,10 @@ For multicomponent discrete and quadratic phase/system APIs, including
 equilibrium and fitting examples, see the
 [Systems.py user guide](docs/Systems.md).
 
+To write a fitting script yourself, or have a coding agent write one, start
+from the [scripting guide](ammber/guides/scripting.md): the recipe as runnable
+code, the conventions and the checks.
+
 To have an AI assistant such as Claude run the fitting pipeline for you
 (`pip install 'ammber[mcp]'`), see the [MCP server guide](docs/MCP.md).
 

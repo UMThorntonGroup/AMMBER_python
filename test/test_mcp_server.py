@@ -472,11 +472,13 @@ def test_resources(workspace):
             texts = {uri: (await client.read_resource(uri)).contents[0].text for uri in listed}
             return listed, texts
     listed, texts = asyncio.run(go())
-    assert set(listed) == {"ammber://guide/fitting", "ammber://format/prisms-json", "ammber://api/systems"}
+    assert set(listed) == {"ammber://guide/fitting", "ammber://format/prisms-json", "ammber://api/systems",
+                           "ammber://guide/scripting"}
     assert all(r.mime_type == "text/markdown" for r in listed.values())
     assert "## Recommendations" in texts["ammber://guide/fitting"]
     assert "## Fields to add" in texts["ammber://format/prisms-json"]
     assert "### IsothermalQuadraticSystem.add_to_dict(" in texts["ammber://api/systems"]
+    assert texts["ammber://guide/scripting"].startswith("# Writing scripts with ammber")
 
 
 def test_fit_eutectic_prompt(workspace):

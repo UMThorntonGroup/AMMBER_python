@@ -11,6 +11,7 @@ from ammber.mcp_server import guides
 def test_shipped_markdown_is_readable():
     assert guides.read_text("fitting_guide.md").startswith("# Fitting quadratic free energies")
     assert "phase_order" in guides.read_text("prisms_json.md")
+    assert "## Recipe: one temperature" in guides.scripting_guide()
 
 
 def test_api_reference_lists_every_public_method():

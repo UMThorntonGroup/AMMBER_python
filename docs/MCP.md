@@ -103,6 +103,7 @@ needs it:
 | `ammber://guide/fitting` | The workflow and fitting recommendations: grid size, `mask` vs `resample`, fit radii, what `check_fit` tells you, and temperature-dependent fits (one tangent at every temperature, `c_ref` "fit" vs "mean"). |
 | `ammber://format/prisms-json` | The system JSON layout, which fields the fit writes and which you must add (`D`, `c0`, `sigma`, `mu_int`, `l_int`, `Vm`, `dimensions`; for temperature-dependent systems also `Q` and `mu_int_Q`). |
 | `ammber://api/systems` | The `ammber.Systems` Python API, generated from the installed package's docstrings. |
+| `ammber://guide/scripting` | How to write Python that uses ammber directly, for code generation: the recipe as runnable code, conventions (component order, phase labels), checks and pitfalls. The same file ships with ammber as `ammber/guides/scripting.md`. |
 
 The `fit_eutectic` prompt runs the whole workflow for a eutectic below its
 eutectic temperature. Its arguments are, in order: database, components,

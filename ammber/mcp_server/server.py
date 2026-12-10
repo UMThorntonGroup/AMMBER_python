@@ -58,7 +58,8 @@ fit IDs, check_temperature_dependent, and export_prisms_json with the tfit ID.
 
 Resources: ammber://guide/fitting (recommendations), ammber://format/prisms-json
 (the output format and the parameters to add), ammber://api/systems (the
-underlying Python API). The fit_eutectic prompt runs the whole workflow for a
+underlying Python API), ammber://guide/scripting (how to write Python that uses
+ammber directly; read it before generating code). The fit_eutectic prompt runs the whole workflow for a
 eutectic; fit_eutectic_temperature_range does it at several temperatures and
 combines the fits.
 """
@@ -622,6 +623,13 @@ def _register_guides(server):
                      mime_type="text/markdown")
     def prisms_json_format() -> str:
         return guides.read_text("prisms_json.md")
+
+    @server.resource("ammber://guide/scripting", name="scripting-guide", title="Writing scripts with ammber",
+                     description="How to write Python that uses ammber directly: the fitting recipe as runnable "
+                                 "code, conventions, checks and pitfalls (for code generation)",
+                     mime_type="text/markdown")
+    def scripting_guide() -> str:
+        return guides.scripting_guide()
 
     @server.resource("ammber://api/systems", name="systems-api", title="ammber.Systems API",
                      description="Classes and methods of ammber.Systems, from the installed docstrings",

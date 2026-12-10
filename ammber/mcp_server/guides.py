@@ -1,7 +1,8 @@
 """
 Text served as MCP resources and prompts: the fitting guide and JSON format
-(Markdown files shipped in resources/), an API reference built from ammber's
-docstrings, and the fit_eutectic prompt.
+(Markdown files shipped in resources/), the scripting guide (shipped with
+ammber itself, in ammber/guides/), an API reference built from ammber's
+docstrings, and the prompts.
 """
 
 import inspect
@@ -23,6 +24,11 @@ API_CLASSES = [
 def read_text(name):
     """A Markdown file from the resources folder."""
     return resources.files(__package__).joinpath("resources", name).read_text(encoding="utf-8")
+
+
+def scripting_guide():
+    """The scripting guide shipped with ammber (ammber/guides/scripting.md)."""
+    return resources.files("ammber").joinpath("guides", "scripting.md").read_text(encoding="utf-8")
 
 
 def _signature(obj):
