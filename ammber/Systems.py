@@ -847,6 +847,35 @@ class IsothermalQuadraticPhase:
         """
         self.add_potential(-np.asarray(potential, dtype=float), xref=xref, Gref=-Gref)
 
+    def recenter_c_ref(self, c_ref):
+        """
+        Move the reference composition to ``c_ref`` without changing the free
+        energy function.
+
+        A is unchanged; B becomes the slope at the new reference,
+        ``B + A @ (c_ref - c_ref_old)``, and C the energy there,
+        ``G(c_ref)``, so ``free_energy`` gives the same values everywhere.
+
+        Parameters
+        ----------
+        c_ref : array_like, shape (n_indep,)
+            New reference composition (a scalar is accepted for one
+            independent component).
+
+        Returns
+        -------
+        IsothermalQuadraticPhase
+            This phase, for chaining.
+        """
+        c_ref = np.asarray(c_ref, dtype=float).reshape(-1)
+        if c_ref.size != self.n_indep:
+            raise ValueError(f"c_ref must contain {self.n_indep} compositions")
+        delta = c_ref - self.c_ref
+        self.C = float(self.C + self.B @ delta + 0.5 * delta @ self.A @ delta)
+        self.B = self.B + self.A @ delta
+        self.c_ref = c_ref.copy()
+        return self
+
     def discretize(self, xdata):
         """
         Sample this phase at the supplied compositions.

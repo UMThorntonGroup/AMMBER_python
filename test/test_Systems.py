@@ -63,6 +63,31 @@ def test_isothermal_quadratic_phase_energy_and_potentials():
     np.testing.assert_allclose(phase.free_energy(x), before)
 
 
+def test_isothermal_quadratic_phase_recenter_c_ref_keeps_the_function():
+    A = np.array([[2.0, 0.5], [0.5, 3.0]])
+    phase = IsothermalQuadraticPhase("FCC", A=A, B=[1.0, -2.0], C=4.0, c_ref=[0.2, 0.3])
+    points = np.array([[0.0, 0.0], [0.4, 0.1], [0.2, 0.3], [0.7, 0.25]])
+    before = phase.free_energy(points)
+
+    assert phase.recenter_c_ref([0.5, 0.1]) is phase
+    np.testing.assert_allclose(phase.c_ref, [0.5, 0.1])
+    np.testing.assert_allclose(phase.free_energy(points), before)
+    np.testing.assert_allclose(phase.A, A)  # curvature unchanged
+    # C is the energy at the new reference, B the slope there
+    assert phase.C == pytest.approx(phase.free_energy(np.array([0.5, 0.1])))
+    np.testing.assert_allclose(phase.B, np.array([1.0, -2.0]) + A @ np.array([0.3, -0.2]))
+
+    with pytest.raises(ValueError, match="2 compositions"):
+        phase.recenter_c_ref([0.1])
+
+    single = IsothermalQuadraticPhase("L", A=[[5.0]], B=[1.0], C=-2.0, c_ref=[0.3])
+    x = np.linspace(0.0, 1.0, 5)
+    before = single.free_energy(x)
+    single.recenter_c_ref(0.6)
+    np.testing.assert_allclose(single.free_energy(x), before)
+    assert single.C == pytest.approx(-2.0 + 0.3 + 0.5 * 5.0 * 0.09)
+
+
 def test_isothermal_quadratic_phase_requires_symmetric_matrix():
     import pytest
 
