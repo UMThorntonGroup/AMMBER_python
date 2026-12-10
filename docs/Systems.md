@@ -160,6 +160,12 @@ interpreted as a vector of compositions; for multiple independent components,
 a one-dimensional input is one composition. To apply a linear potential to a
 quadratic phase, use its `add_potential` or `remove_potential` method.
 
+`phase.recenter_c_ref(c_ref)` moves the reference composition without changing the
+free energy function: `A` is kept, `B` becomes the slope at the new reference
+(`B + A @ (c_ref_new - c_ref_old)`) and `C` the energy there, so
+`free_energy` returns the same values everywhere. This is useful, for example,
+to put several phases' references at a common composition.
+
 ## Fitting quadratic phases
 
 `IsothermalQuadraticPhase.fit_phase(discrete_phase, equilibrium=None)` fits a
@@ -313,6 +319,24 @@ from its line in `fit_residuals`. It warns if `A(T)` is not positive definite
 at the lowest or highest temperature; since `A(T)` is linear in T, being
 positive definite at both ends means it is positive definite in between
 (`is_positive_definite(T)` checks one temperature).
+
+By default each parameter, `c_ref` included, is fitted as its own line. Since
+`c_ref` enters G quadratically, G(c, T) is then not linear in T at a fixed
+composition, but `c_ref(T)` follows each isotherm's reference (for fits made
+against an equilibrium, its equilibrium composition), and with two isotherms
+fitted the same way, the interpolated system keeps their common-tangent
+structure. Pass `c_ref="mean"` (or a composition) to `from_isothermal` to
+first move every isotherm's reference to one common composition with
+`IsothermalQuadraticPhase.recenter_c_ref`, which does not change its energy:
+then `c_ref_1 = 0`, only `A`, `B` and `C` vary, and G(c, T) is linear in T
+at every composition (with two isotherms, exactly the linear interpolation of
+their energies). For a system, `c_ref` may also be a dict mapping phase names
+to `None`, `"mean"` or a composition:
+
+```python
+system = TemperatureDependentQuadraticSystem.from_isothermal(fits, c_ref="mean")
+system = TemperatureDependentQuadraticSystem.from_isothermal(fits, c_ref={"LIQUID": "mean"})
+```
 
 How good is a line? A phase's Gibbs energy is curved in T
 (d²G/dT² = -Cp/T), so `C(T)` can miss the absolute energy by tens of J/mol

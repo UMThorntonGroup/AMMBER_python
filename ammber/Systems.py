@@ -847,6 +847,35 @@ class IsothermalQuadraticPhase:
         """
         self.add_potential(-np.asarray(potential, dtype=float), xref=xref, Gref=-Gref)
 
+    def recenter_c_ref(self, c_ref):
+        """
+        Move the reference composition to ``c_ref`` without changing the free
+        energy function.
+
+        A is unchanged; B becomes the slope at the new reference,
+        ``B + A @ (c_ref - c_ref_old)``, and C the energy there,
+        ``G(c_ref)``, so ``free_energy`` gives the same values everywhere.
+
+        Parameters
+        ----------
+        c_ref : array_like, shape (n_indep,)
+            New reference composition (a scalar is accepted for one
+            independent component).
+
+        Returns
+        -------
+        IsothermalQuadraticPhase
+            This phase, for chaining.
+        """
+        c_ref = np.asarray(c_ref, dtype=float).reshape(-1)
+        if c_ref.size != self.n_indep:
+            raise ValueError(f"c_ref must contain {self.n_indep} compositions")
+        delta = c_ref - self.c_ref
+        self.C = float(self.C + self.B @ delta + 0.5 * delta @ self.A @ delta)
+        self.B = self.B + self.A @ delta
+        self.c_ref = c_ref.copy()
+        return self
+
     def discretize(self, xdata):
         """
         Sample this phase at the supplied compositions.
@@ -1460,6 +1489,24 @@ def _linear_fit_in_T(temperatures, values):
             float(np.max(np.abs(residual))) if residual.size else 0.0)
 
 
+def _recentered(phases, c_ref):
+    """
+    Copies of isothermal quadratic phases recentered to one common reference:
+    the mean of their c_ref for "mean", otherwise the composition given.
+    """
+    if isinstance(c_ref, str):
+        if c_ref != "mean":
+            raise ValueError('c_ref must be None, "mean" or a composition')
+        target = np.mean([p.c_ref for p in phases], axis=0)
+    else:
+        target = np.asarray(c_ref, dtype=float).reshape(-1)
+    copies = []
+    for p in phases:
+        copy = IsothermalQuadraticPhase(p.name, p.A, p.B, p.C, p.c_ref, T=p.T)
+        copies.append(copy.recenter_c_ref(target))
+    return copies
+
+
 class TemperatureDependentQuadraticPhase:
     """
     A single phase described by a multicomponent quadratic Gibbs free energy
@@ -1520,7 +1567,7 @@ class TemperatureDependentQuadraticPhase:
         return value
 
     @classmethod
-    def from_isothermal(cls, phases):
+    def from_isothermal(cls, phases, c_ref=None):
         """
         Fit each parameter as a line in T, by least squares, to isothermal
         quadratic fits of one phase at several temperatures.
@@ -1532,6 +1579,18 @@ class TemperatureDependentQuadraticPhase:
         ----------
         phases : list of IsothermalQuadraticPhase
             The phase at two or more distinct temperatures (each phase's ``T``).
+            They are not modified.
+        c_ref : None, "mean" or array_like, optional
+            None (default): fit c_ref as a line in T like the other
+            parameters. Because c_ref enters G quadratically, G(c, T) is then
+            not linear in T at a fixed composition, but each isotherm's c_ref
+            (e.g. an equilibrium composition) is followed.
+            "mean" or a composition: first move every isotherm's reference
+            to one common composition (``IsothermalQuadraticPhase.recenter_c_ref``,
+            which does not change its free energy), the mean of their c_ref
+            or the composition given, so c_ref_1 = 0. Then only A, B and C
+            vary, and G(c, T) is linear in T at every composition; with two
+            isotherms it is exactly the linear interpolation of their energies.
 
         Returns
         -------
@@ -1546,6 +1605,8 @@ class TemperatureDependentQuadraticPhase:
         n_indep = {p.n_indep for p in phases}
         if len(n_indep) != 1:
             raise ValueError("phases must all have the same number of independent components")
+        if c_ref is not None:
+            phases = _recentered(phases, c_ref)
 
         A, A1, res_A = _linear_fit_in_T(temperatures, [p.A for p in phases])
         B, B1, res_B = _linear_fit_in_T(temperatures, [p.B for p in phases])
@@ -1620,7 +1681,7 @@ class TemperatureDependentQuadraticSystem:
         self.phases = dict(phases) if phases is not None else {}
 
     @classmethod
-    def from_isothermal(cls, systems):
+    def from_isothermal(cls, systems, c_ref=None):
         """
         Fit every phase's parameters as lines in T to isothermal quadratic
         systems at several temperatures (for example one
@@ -1633,6 +1694,13 @@ class TemperatureDependentQuadraticSystem:
         ----------
         systems : list of IsothermalQuadraticSystem
             Fits at two or more distinct temperatures (each system's ``T``).
+            They are not modified.
+        c_ref : None, "mean" or dict, optional
+            How each phase's c_ref is treated (see
+            ``TemperatureDependentQuadraticPhase.from_isothermal``): None fits
+            it as a line in T for every phase, "mean" recenters every phase to
+            the mean of its isotherms' c_ref, and a dict maps phase names to
+            None, "mean" or a composition (phases not listed use None).
 
         Returns
         -------
@@ -1656,9 +1724,16 @@ class TemperatureDependentQuadraticSystem:
                     raise ValueError(
                         f"phase {name!r} has T={phase.T:g} in a system with T={s.T:g}"
                     )
+        if isinstance(c_ref, dict):
+            unknown = sorted(set(c_ref) - set(first.phases))
+            if unknown:
+                raise ValueError(f"c_ref names phases {unknown} that are not in the systems")
+            per_phase = {name: c_ref.get(name) for name in first.phases}
+        else:
+            per_phase = dict.fromkeys(first.phases, c_ref)
         phases = {
             name: TemperatureDependentQuadraticPhase.from_isothermal(
-                [s.phases[name] for s in systems]
+                [s.phases[name] for s in systems], c_ref=per_phase[name]
             )
             for name in first.phases
         }
