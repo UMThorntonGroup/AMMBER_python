@@ -66,6 +66,52 @@ is its driving force.
   sampled data. A negative margin means a phase that should be metastable
   would appear.
 
+## Temperature-dependent fits
+
+For a simulation over a range of temperatures (e.g. directional
+solidification in a gradient), fit at several temperatures and combine the
+fits into a system whose parameters are linear in T (A + A1 T, B + B1 T,
+C + C1 T, c_ref + c_ref_1 T; AMMBER-PRISMS-PF's
+TemperatureDependentQuadraticSystem):
+
+1. `sample_system` at each temperature (two or more, spanning the
+   temperatures the simulation will reach).
+2. `fit_quadratic` at each, **the same way**: same x, same
+   `metastable_phases`, same radii, and the same tangent plane. Fits made
+   against different tangents (for example the stable three-solid plane below
+   a eutectic and a solid-liquid plane above it) give coefficients that jump
+   between temperatures and fit poorly as lines. Use `tangent_phases` to keep
+   one tangent everywhere, e.g. the solids' plane (metastable above the
+   eutectic temperature) with the liquid in `metastable_phases`.
+3. `fit_temperature_dependent` with the fit IDs. Read `residuals`: how far
+   the isothermal fits are from straight lines. With two fits they are zero.
+4. `check_temperature_dependent`: the fitted equilibrium and margins at the
+   fit temperatures (compared with the sampled data), between them and beyond.
+5. `export_prisms_json` with the `tfit_N` ID.
+
+`c_ref`: with "fit" (default) each phase's c_ref is its own line, following
+the isotherms' equilibrium compositions; G is then not linear in T at a fixed
+composition. With "mean" each phase's isotherms are first recentered to their
+mean c_ref (their energies are unchanged), so only A, B and C vary and G is
+linear in T at every composition (exactly the interpolation of two
+isotherms). On Al-Cu (solids' tangent at every temperature):
+
+- three isotherms (769, 819, 859 K): the fitted eutectic is 819.1 K with
+  "mean" and 819.2 K with "fit" (TDB 819.0 K); extrapolated to 880 K, "fit"
+  keeps FCC_A1's equilibrium composition plausible (x_Cu 0.045) while "mean"
+  sends it to 0.19, because FCC_A1's equilibrium composition moves a lot
+  (0.016 to 0.040) along a steep A;
+- two isotherms (769, 819 K): "mean" extrapolates the FCC solvus 50 K below
+  the range better (0.0125 against "fit" 0.006; TDB 0.010), while "fit"
+  reproduces it slightly better between the fit temperatures.
+
+Check both with `check_temperature_dependent` when it matters.
+
+A phase's Gibbs energy is curved in T (d2G/dT2 = -Cp/T), so a line misses the
+absolute energy by tens of J/mol over 100 K; most of that is common to all
+phases and cancels in equilibria and driving forces. Keep the range close to
+what the simulation needs.
+
 ## Memory and time
 
 Sampling cost grows with the number of site-fraction points, which grows

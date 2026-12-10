@@ -21,14 +21,15 @@ from pydantic import BaseModel, Field
 
 from ammber.Systems import IsothermalDiscreteSystem, _grid_divisions, _grid_points
 
-from . import guides, pipeline
+from . import guides, pipeline, temperature
 from .registry import Registry
 from .workspace import Workspace
 
 INSTRUCTIONS = """\
 ammber fits parabolic (quadratic) free energies to CALPHAD databases for
 phase-field models. Objects live in server memory and are passed between tools
-by ID: databases are "db_N", sampled systems "sys_N", fits "fit_N".
+by ID: databases are "db_N", sampled systems "sys_N", fits "fit_N",
+temperature-dependent fits "tfit_N".
 Compositions are objects of independent-component mole fractions, e.g.
 {"AG": 0.18, "CU": 0.14}; the solvent is the remainder. Energies are J/mol.
 
@@ -49,10 +50,17 @@ Workflow:
    existing file keeps its other parameters (D, sigma, ...).
 Use list_objects to see what is held and drop to free memory.
 
+Temperature-dependent systems (parameters linear in T): sample and fit at two
+or more temperatures the same way (same x, metastable_phases and radii, and
+the same tangent: pass tangent_phases, e.g. the solids, to keep one tangent
+plane even where it is metastable), then fit_temperature_dependent with the
+fit IDs, check_temperature_dependent, and export_prisms_json with the tfit ID.
+
 Resources: ammber://guide/fitting (recommendations), ammber://format/prisms-json
 (the output format and the parameters to add), ammber://api/systems (the
 underlying Python API). The fit_eutectic prompt runs the whole workflow for a
-eutectic.
+eutectic; fit_eutectic_temperature_range does it at several temperatures and
+combines the fits.
 """
 
 TDB_SUFFIXES = {".tdb"}
@@ -476,6 +484,11 @@ def _register_pipeline_tools(server, workspace, registry, limits, compute_lock):
             description="phases to fit that are not in equilibrium at x, each near the given composition "
                         '(null: near x), e.g. {"LIQUID": null} for a liquid below the eutectic temperature')] = None,
         npts: Annotated[int, Field(ge=2, le=201, description='grid points per axis for select="resample"')] = 21,
+        tangent_phases: Annotated[list[str] | None, Field(
+            description="only these sampled phases' equilibrium at x sets the tangent plane, even if it is "
+                        'metastable, e.g. ["FCC_A1", "AL2CU"] for the two-solid tangent above the eutectic '
+                        "temperature; default: all sampled phases (the stable equilibrium). For a "
+                        "temperature-dependent fit, use the same tangent_phases at every temperature")] = None,
     ) -> pipeline.FitResult:
         """
         Fit a quadratic free energy G = 0.5 (c - c_ref) A (c - c_ref) + B (c - c_ref) + C
@@ -487,13 +500,62 @@ def _register_pipeline_tools(server, workspace, registry, limits, compute_lock):
         record, result = await _run_locked(
             compute_lock,
             lambda: pipeline.fit_quadratic_impl(system, sys_id, x, xdist, select, xdist_per_phase,
-                                                metastable_phases, npts),
+                                                metastable_phases, npts, tangent_phases),
             "fit_quadratic",
         )
         result.fit_id = registry.add("quadratic_system", record, {
-            "sys_id": sys_id, "x": result.x, "select": select, "phases": list(result.phases),
+            "sys_id": sys_id, "temperature": result.temperature, "x": result.x, "select": select,
+            "tangent_phases": result.tangent_phases, "phases": list(result.phases),
         })
         return result
+
+    @server.tool()
+    async def fit_temperature_dependent(
+        fit_ids: Annotated[list[str], Field(
+            min_length=2, description="IDs from fit_quadratic, made the same way at two or more temperatures")],
+        c_ref: Annotated[Literal["fit", "mean"] | dict[str, Literal["fit", "mean"]], Field(
+            description='"fit": fit each phase\'s c_ref as a line in T like the other parameters (follows '
+                        "each isotherm's equilibrium compositions; G is then not linear in T at a fixed "
+                        'composition). "mean": first recenter each phase\'s isotherms to their mean c_ref '
+                        "(the energies are unchanged), so only A, B, C vary and G is linear in T at every "
+                        "composition (exactly interpolates two isotherms; extrapolates better). Or a dict "
+                        "per phase name")] = "fit",
+    ) -> temperature.TemperatureFitResult:
+        """
+        Combine isothermal fits into a temperature-dependent quadratic system:
+        every parameter linear in T (A + A1 T, B + B1 T, C + C1 T, c_ref + c_ref_1 T),
+        the form read by AMMBER-PRISMS-PF's TemperatureDependentQuadraticSystem.
+        Each parameter is a least-squares line through the fits; the residuals
+        show how far the fits are from lines. Returns a "tfit_N" ID.
+        """
+        records = [registry.get(fid, "quadratic_system") for fid in fit_ids]
+        record, result = await _run_locked(
+            compute_lock, lambda: temperature.combine_impl(records, list(fit_ids), c_ref),
+            "fit_temperature_dependent",
+        )
+        result.tfit_id = registry.add("temperature_dependent_system", record, {
+            "fit_ids": result.fit_ids, "temperatures": result.temperatures, "phases": list(result.phases),
+        })
+        return result
+
+    @server.tool()
+    async def check_temperature_dependent(
+        tfit_id: Annotated[str, Field(description="ID from fit_temperature_dependent")],
+        temperatures: Annotated[list[float] | None, Field(
+            description="temperatures (K) to check; default: the fit temperatures and the midpoints between them")] = None,
+    ) -> temperature.TemperatureCheckResult:
+        """
+        Check a temperature-dependent fit: at each temperature, solve the fitted
+        common tangent (at the composition and among the phases of the nearest
+        fit) and report phase fractions and compositions, the tangent slope and
+        every other phase's margin above the plane. At fit temperatures these are
+        compared with the sampled equilibrium. "problems" is empty when consistent.
+        """
+        record = registry.get(tfit_id, "temperature_dependent_system")
+        return await _run_locked(
+            compute_lock, lambda: temperature.check_impl(record, tfit_id, temperatures),
+            "check_temperature_dependent",
+        )
 
     @server.tool()
     async def check_fit(
@@ -511,7 +573,8 @@ def _register_pipeline_tools(server, workspace, registry, limits, compute_lock):
 
     @server.tool()
     async def export_prisms_json(
-        fit_id: Annotated[str, Field(description="ID from fit_quadratic")],
+        fit_id: Annotated[str, Field(
+            description="ID from fit_quadratic (fit_N) or from fit_temperature_dependent (tfit_N)")],
         path: Annotated[str, Field(description="output .json path, relative to the workspace root")],
         merge: Annotated[bool, Field(
             description="if the file exists, update its fitted values (c_ref, A, B, C) and keep everything "
@@ -523,18 +586,22 @@ def _register_pipeline_tools(server, workspace, registry, limits, compute_lock):
             description='new names for fitted phases, e.g. {"FCC_A1": "FCC_A1_0"} to match an existing file')] = None,
         add_templates: Annotated[bool, Field(
             description="add placeholder (-1) entries for parameters the fit does not give "
-                        "(D, c0, sigma, mu_int, l_int, Vm, dimensions)")] = False,
+                        "(D, c0, sigma, mu_int, l_int, Vm, dimensions; for a temperature-dependent fit "
+                        "also the activation energies Q and mu_int_Q)")] = False,
         convert_to_volumetric_energy: Annotated[bool, Field(
             description="value of convert_fractional_to_volumetric_energy")] = True,
     ) -> pipeline.ExportResult:
         """
         Write a fit as AMMBER-PRISMS-PF system JSON: "phases" keyed by phase name
-        and "phase_order" for the phase-indexed matrices.
+        and "phase_order" for the phase-indexed matrices. A temperature-dependent
+        fit also writes each phase's A1, B1, C1 and c_ref_1 (parameter = value +
+        value_1 T), for TemperatureDependentQuadraticSystem.
         """
-        record = registry.get(fit_id, "quadratic_system")
+        kind, record = registry.get_one_of(fit_id, ("quadratic_system", "temperature_dependent_system"))
+        system = record.quadratic if kind == "quadratic_system" else record.system
         return await _run_locked(
             compute_lock,
-            lambda: pipeline.export_impl(record, workspace, path, phase_order, rename, merge, overwrite,
+            lambda: pipeline.export_impl(system, workspace, path, phase_order, rename, merge, overwrite,
                                          add_templates, convert_to_volumetric_energy, limits.max_tdb_bytes),
             "export_prisms_json",
         )
@@ -578,6 +645,24 @@ def _register_guides(server):
     ) -> str:
         return guides.fit_eutectic_prompt(database, components, solution_component, eutectic_composition,
                                           temperature, liquid_phase, solid_phases, output)
+
+    @server.prompt(name="fit_eutectic_temperature_range", title="Fit a eutectic over a temperature range",
+                   description="Fit a eutectic at several temperatures on one tangent plane, combine the fits "
+                               "into a temperature-dependent system, check it and export the PRISMS-PF JSON")
+    def fit_eutectic_temperature_range(
+        database: Annotated[str, Field(description="TDB path in the workspace, e.g. AlCu.TDB")],
+        components: Annotated[str, Field(description="independent components, e.g. CU")],
+        solution_component: Annotated[str, Field(description="solvent element, e.g. AL")],
+        eutectic_composition: Annotated[str, Field(description='eutectic liquid composition, e.g. {"CU": 0.177}')],
+        temperatures: Annotated[str, Field(description="fit temperatures in K, e.g. 769, 819, 859")],
+        liquid_phase: Annotated[str, Field(description="name of the liquid phase")] = "LIQUID",
+        solid_phases: Annotated[str, Field(description="the solid phases, e.g. FCC_A1, AL2CU")] = "",
+        c_ref: Annotated[str, Field(description='"fit" or "mean" (see fit_temperature_dependent)')] = "fit",
+        output: Annotated[str, Field(description="output JSON path in the workspace")] = "system.json",
+    ) -> str:
+        return guides.fit_eutectic_temperature_range_prompt(
+            database, components, solution_component, eutectic_composition, temperatures, liquid_phase,
+            solid_phases, c_ref, output)
 
 
 def _check_limits(limits):

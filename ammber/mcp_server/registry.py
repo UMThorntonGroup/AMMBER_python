@@ -13,6 +13,7 @@ PREFIXES = {
     "database": "db",
     "discrete_system": "sys",
     "quadratic_system": "fit",
+    "temperature_dependent_system": "tfit",
 }
 
 
@@ -76,6 +77,16 @@ class Registry:
                     f"no {what} with ID {obj_id!r}; available: {available or 'none'}"
                 )
             return entry.obj
+
+    def get_one_of(self, obj_id, kinds):
+        """(kind, object) stored under `obj_id`, which must be one of `kinds`."""
+        with self._lock:
+            entry = self._entries.get(obj_id)
+            if entry is None or entry.kind not in kinds:
+                available = sorted(e.id for e in self._entries.values() if e.kind in kinds)
+                what = " or ".join(k.replace("_", " ") for k in kinds)
+                raise ToolError(f"no {what} with ID {obj_id!r}; available: {available or 'none'}")
+            return entry.kind, entry.obj
 
     def drop(self, obj_id):
         with self._lock:

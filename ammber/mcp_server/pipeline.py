@@ -14,7 +14,7 @@ import numpy as np
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field
 
-from ammber.Systems import IsothermalQuadraticSystem
+from ammber.Systems import IsothermalDiscreteSystem, IsothermalQuadraticSystem
 
 from . import analysis
 
@@ -72,8 +72,12 @@ class FitPhase(BaseModel):
 class FitResult(BaseModel):
     fit_id: str
     sys_id: str
+    temperature: float = Field(description="K")
     x: dict[str, float]
     select: str
+    tangent_phases: list[str] | None = Field(
+        description="phases whose equilibrium at x set the tangent plane; null: all sampled phases"
+    )
     tangent_plane: TangentPlane
     phases: dict[str, FitPhase]
     warnings: list[str]
@@ -123,8 +127,10 @@ class FitRecord:
     quadratic: IsothermalQuadraticSystem
     sys_id: str
     x: np.ndarray
-    equilibrium: object  # IsothermalEquilibrium of the sampled system at x
+    equilibrium: object  # IsothermalEquilibrium (of the tangent phases) at x
     tdb_margins: dict = field(default_factory=dict)  # source phase -> min(G - plane)
+    temperature: float = 0.0
+    tangent_phases: list | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -214,6 +220,24 @@ def _selector(select, xdist, xdist_per_phase, npts):
     return lambda phase, center: phase.resample_near_xpoint(center, xdist=radius(phase.name), npts=npts)
 
 
+def _tangent_system(system, tangent_phases):
+    """
+    The system whose equilibrium at x sets the tangent plane: all sampled phases,
+    or only `tangent_phases` (whose equilibrium may then be metastable).
+    """
+    if not tangent_phases:
+        return system, None
+    names = [str(p).strip().upper() for p in tangent_phases]
+    unknown = [p for p in names if p not in system.phases]
+    if unknown:
+        raise ToolError(f"tangent_phases names phases {unknown} that were not sampled; sampled: {sorted(system.phases)}")
+    if len(set(names)) != len(names):
+        raise ToolError(f"tangent_phases has duplicates: {names}")
+    subset = IsothermalDiscreteSystem(system.components, system.solution_component)
+    subset.phases = {p: system.phases[p] for p in names}
+    return subset, names
+
+
 def _check_fit_args(system, xv, select, xdist_per_phase, metastable_phases):
     if select not in ("mask", "resample"):
         raise ToolError('select must be "mask" or "resample"')
@@ -233,11 +257,13 @@ def _check_fit_args(system, xv, select, xdist_per_phase, metastable_phases):
     return centers
 
 
-def fit_quadratic_impl(system, sys_id, x, xdist, select, xdist_per_phase, metastable_phases, npts):
+def fit_quadratic_impl(system, sys_id, x, xdist, select, xdist_per_phase, metastable_phases, npts,
+                       tangent_phases=None):
     """
     Fit quadratics as in ammber's examples: the phases in equilibrium at x near
     their equilibrium compositions, the metastable phases near the given
-    compositions, all against the equilibrium tangent plane at x.
+    compositions, all against the equilibrium tangent plane at x. With
+    tangent_phases, only those phases' equilibrium sets the plane.
     Returns (FitRecord, FitResult without fit_id).
     """
     xv = composition(system, x)
@@ -245,17 +271,18 @@ def fit_quadratic_impl(system, sys_id, x, xdist, select, xdist_per_phase, metast
     metastable_phases = {str(k).strip().upper(): v for k, v in (metastable_phases or {}).items()}
     centers = _check_fit_args(system, xv, select, xdist_per_phase, metastable_phases)
     comps = system.components
+    tangent_system, tangent_names = _tangent_system(system, tangent_phases)
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        eq = _find_equilibrium(system, xv)
+        eq = _find_equilibrium(tangent_system, xv)
         sources = {analysis.source_phase(system, name) for name, _, _ in eq.points}
         clash = sorted(set(centers) & sources)
         if clash:
             raise ToolError(f"phases {clash} are in equilibrium at x and are fitted there; "
                             "do not also list them as metastable")
         select_points = _selector(select, xdist, xdist_per_phase, npts)
-        data = system._near_equilibrium(xv, select_points)
+        data = tangent_system._near_equilibrium(xv, select_points)
         grouped = analysis.phases_from_vertices(eq.points, xv)
         fit_centers = {name: grouped[name][1] for name in data.phases}
         for name, center in centers.items():
@@ -292,12 +319,15 @@ def fit_quadratic_impl(system, sys_id, x, xdist, select, xdist_per_phase, metast
         equilibrium=eq,
         tdb_margins={name: analysis.margin_above_plane(p, slope, intercept)
                      for name, p in system.phases.items()},
+        temperature=float(next(iter(system.phases.values())).T),
+        tangent_phases=tangent_names,
     )
     messages = _warning_messages(caught)
     messages += [f"phase {n!r}: A is not positive definite (eigenvalues {p.A_eigenvalues})"
                  for n, p in phases.items() if not p.positive_definite]
     result = FitResult(
-        fit_id="", sys_id=sys_id, x=_named(comps, xv), select=select,
+        fit_id="", sys_id=sys_id, temperature=record.temperature, x=_named(comps, xv), select=select,
+        tangent_phases=tangent_names,
         tangent_plane=_plane(slope, intercept, comps, system.solution_component),
         phases=phases, warnings=messages,
     )
@@ -347,9 +377,10 @@ def check_fit_impl(record, fit_id):
         if n not in not_pd:
             omega, _ = analysis.grand_potential(phase, sol["slope"])
             margin_fit = round(omega - sol["intercept"], 4)
-            if margin_fit < 0:
-                problems.append(f"phase {n!r} lies {-margin_fit:.4g} J/mol below the fitted tangent plane")
         tdb_margin = record.tdb_margins.get(n)
+        if margin_fit is not None and margin_fit < 0 and (tdb_margin is None or tdb_margin >= 0):
+            problems.append(f"phase {n!r} lies {-margin_fit:.4g} J/mol below the fitted tangent plane, "
+                            "but not below the sampled one")
         other[n] = Margin(fit=margin_fit, tdb=None if tdb_margin is None else round(tdb_margin, 4))
 
     return CheckResult(
@@ -388,12 +419,16 @@ def _load_existing(path, display, max_bytes):
     return existing
 
 
-def export_impl(record, workspace, path, phase_order, rename, merge, overwrite, add_templates,
+def export_impl(system, workspace, path, phase_order, rename, merge, overwrite, add_templates,
                 convert_to_volumetric_energy, max_bytes):
-    """Write (or update) an AMMBER-PRISMS-PF system JSON from a fit."""
+    """
+    Write (or update) an AMMBER-PRISMS-PF system JSON from a fitted system, an
+    IsothermalQuadraticSystem or a TemperatureDependentQuadraticSystem (both
+    have add_to_dict).
+    """
     out_path = workspace.output_file(path, {".json"})
     display = workspace.display(out_path)
-    quad = _renamed(record.quadratic, {str(k): str(v) for k, v in (rename or {}).items()})
+    quad = _renamed(system, {str(k): str(v) for k, v in (rename or {}).items()})
 
     exists = out_path.exists()
     if exists and merge:

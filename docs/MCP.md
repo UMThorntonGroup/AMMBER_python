@@ -77,7 +77,7 @@ full path to `ammber-mcp` (from `which ammber-mcp`) as the `command`.
 
 Objects live in the server's memory and are passed between tools by short
 IDs: databases are `db_1`, `db_2`, ...; sampled systems `sys_1`, ...; fits
-`fit_1`, .... Compositions are given by component name, for example
+`fit_1`, ...; temperature-dependent fits `tfit_1`, .... Compositions are given by component name, for example
 `{"AG": 0.18, "CU": 0.14}`; the solvent is the remainder. Energies are J/mol
 of atoms.
 
@@ -86,9 +86,11 @@ of atoms.
 | `load_database(path)` | Load a `.tdb` file from the workspace; returns its elements and phases. |
 | `sample_system(db_id, components, solution_component, temperature, phases?, n=400, max_points_per_phase=100000, dry_run=false)` | Sample each phase at one temperature on a grid of its sublattice site fractions (`IsothermalDiscreteSystem.fromTDB`). `dry_run=true` reports the grid sizes without computing anything. |
 | `equilibrium(sys_id, x)` | Phases present at composition `x`, with fractions, compositions and the common tangent plane (chemical potentials of every element). |
-| `fit_quadratic(sys_id, x, xdist=0.005, select="mask", xdist_per_phase?, metastable_phases?, npts=21)` | Fit `G = 0.5 (c - c_ref) A (c - c_ref) + B (c - c_ref) + C` to each phase in equilibrium at `x`, and to each phase listed in `metastable_phases`, all against the equilibrium tangent plane. Reports coefficients, eigenvalues of A and fit errors. |
+| `fit_quadratic(sys_id, x, xdist=0.005, select="mask", xdist_per_phase?, metastable_phases?, npts=21, tangent_phases?)` | Fit `G = 0.5 (c - c_ref) A (c - c_ref) + B (c - c_ref) + C` to each phase in equilibrium at `x`, and to each phase listed in `metastable_phases`, all against the equilibrium tangent plane. With `tangent_phases`, only those phases' equilibrium at `x` sets the plane, even where it is metastable (e.g. the solids above a eutectic temperature). Reports coefficients, eigenvalues of A and fit errors. |
 | `check_fit(fit_id)` | Solve the fitted quadratics' common tangent and compare it with the sampled equilibrium; reports every other phase's margin above the tangent plane. `problems` is empty when the fit is consistent. |
-| `export_prisms_json(fit_id, path, merge=true, overwrite=false, phase_order?, rename?, add_templates=false, convert_to_volumetric_energy=true)` | Write the AMMBER-PRISMS-PF system JSON. With `merge`, an existing file keeps everything except the fitted values (`D`, `sigma`, ... survive refits). |
+| `fit_temperature_dependent(fit_ids, c_ref="fit")` | Combine isothermal fits at two or more temperatures into a system with every parameter linear in T (`A + A1 T`, `B + B1 T`, `C + C1 T`, `c_ref + c_ref_1 T`), by least squares; reports the line-fit residuals. `c_ref="mean"` first recenters each phase's isotherms to a common reference so G is linear in T at every composition. |
+| `check_temperature_dependent(tfit_id, temperatures?)` | At each temperature (default: the fit temperatures and midpoints), solve the fitted common tangent and report phase compositions, fractions and the other phases' margins; at fit temperatures, compared with the sampled data. |
+| `export_prisms_json(fit_id, path, merge=true, overwrite=false, phase_order?, rename?, add_templates=false, convert_to_volumetric_energy=true)` | Write the AMMBER-PRISMS-PF system JSON from a `fit_N` or a `tfit_N` (which adds `A1`, `B1`, `C1`, `c_ref_1`, and with templates `Q` and `mu_int_Q`). With `merge`, an existing file keeps everything except the fitted values (`D`, `sigma`, ... survive refits). |
 | `list_objects()`, `drop(object_id)` | See what is held in memory, and free it. |
 
 ## Resources and prompts
@@ -98,8 +100,8 @@ needs it:
 
 | resource | content |
 |---|---|
-| `ammber://guide/fitting` | The workflow and fitting recommendations: grid size, `mask` vs `resample`, fit radii, what `check_fit` tells you. |
-| `ammber://format/prisms-json` | The system JSON layout, which fields the fit writes and which you must add (`D`, `c0`, `sigma`, `mu_int`, `l_int`, `Vm`, `dimensions`). |
+| `ammber://guide/fitting` | The workflow and fitting recommendations: grid size, `mask` vs `resample`, fit radii, what `check_fit` tells you, and temperature-dependent fits (one tangent at every temperature, `c_ref` "fit" vs "mean"). |
+| `ammber://format/prisms-json` | The system JSON layout, which fields the fit writes and which you must add (`D`, `c0`, `sigma`, `mu_int`, `l_int`, `Vm`, `dimensions`; for temperature-dependent systems also `Q` and `mu_int_Q`). |
 | `ammber://api/systems` | The `ammber.Systems` Python API, generated from the installed package's docstrings. |
 
 The `fit_eutectic` prompt runs the whole workflow for a eutectic below its
@@ -112,6 +114,16 @@ the arguments on spaces, so write each one without spaces:
 
 ```text
 /mcp__ammber__fit_eutectic Ag-Al-Cu.TDB AG,CU AL {"AG":0.1823,"CU":0.1276} 771.4 LIQUID FCC_A1,HCP_A3,THETA system.json
+```
+
+The `fit_eutectic_temperature_range` prompt does the same at several
+temperatures and combines the fits (see below). Its arguments are database,
+components, solvent, eutectic composition and the fit temperatures, then
+optionally the liquid phase, the solid phases, `c_ref` ("fit" or "mean") and
+the output file:
+
+```text
+/mcp__ammber__fit_eutectic_temperature_range AlCu.TDB CU AL {"CU":0.177} 769,819,859 LIQUID FCC_A1,AL2CU fit system.json
 ```
 
 ## Example: the Al-Ag-Cu ternary eutectic
@@ -155,6 +167,31 @@ The JSON then needs the kinetic and interface parameters (see
 `ammber://format/prisms-json`). Keep them in the file: later exports with
 `merge=true` replace only the fitted values. To match a hand-written
 parameter file's phase names or order, use `rename` and `phase_order`.
+
+## Example: a temperature-dependent Al-Cu fit
+
+For a simulation spanning a range of temperatures, such as directional
+solidification in a gradient, the parameters can be linear in T (the form
+read by AMMBER-PRISMS-PF's `TemperatureDependentQuadraticSystem`). With
+`AlCu.TDB` (from ammber's `test/databases`) in the workspace, the assistant:
+
+1. Samples LIQUID, FCC_A1 and AL2CU at 769, 819 and 859 K (`sys_1` to
+   `sys_3`); the eutectic temperature is 819.0 K.
+2. Fits each the same way: `fit_quadratic` at `{"CU": 0.177}` with
+   `tangent_phases=["FCC_A1", "AL2CU"]` and `metastable_phases={"LIQUID": null}`.
+   The solids' tangent is stable at 769 K and metastable at 859 K; the liquid
+   lies 789 J/mol above it at 769 K and 623 J/mol below it at 859 K, in the
+   fit and in the TDB, and `check_fit` reports no problems.
+3. `fit_temperature_dependent(["fit_1", "fit_2", "fit_3"])` gives `tfit_1`;
+   the residuals show how far each parameter is from a line (for example C of
+   FCC_A1: 131 J/mol, much of it common to all phases).
+4. `check_temperature_dependent("tfit_1")` reports, at each temperature, the
+   solid compositions and the liquid's margin: it crosses zero near 819 K.
+5. `export_prisms_json("tfit_1", "system.json", add_templates=true)` writes
+   `A1`, `B1`, `C1`, `c_ref_1` and placeholders for `Q` and `mu_int_Q`.
+
+See "Temperature-dependent fits" in `ammber://guide/fitting` for the choice
+of `c_ref` and the accuracy of linear coefficients.
 
 ## Limits
 

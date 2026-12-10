@@ -67,3 +67,14 @@ physics of the problem.
 system-level fit fields, so these parameters can live in the file and survive
 refits. Use `rename` when the fit's phase names differ from the file's (for
 example a miscibility-gap branch `FCC_A1_0`).
+
+## Temperature-dependent systems
+
+A fit from `fit_temperature_dependent` is written for AMMBER-PRISMS-PF's
+`TemperatureDependentQuadraticSystem`: every fitted parameter is linear in the
+absolute temperature, parameter(T) = value + value_1 T, so each phase also
+gets `A1`, `B1`, `C1` and `c_ref_1`. That class also reads, per phase, the
+activation-energy matrix `Q` (diffusivity `D exp(-Q / RT)`, J/mol) and, for
+the system, `mu_int_Q` (interface mobility `mu_int exp(-mu_int_Q / RT)`,
+indexed by `phase_order`). `add_templates=true` adds both as -1
+placeholders; 0 means no temperature dependence.

@@ -51,7 +51,8 @@ def test_tools_listed(workspace):
             return {t.name: t for t in (await client.list_tools()).tools}
     tools = asyncio.run(go())
     assert set(tools) == {"load_database", "sample_system", "equilibrium", "fit_quadratic",
-                          "check_fit", "export_prisms_json", "list_objects", "drop"}
+                          "check_fit", "fit_temperature_dependent", "check_temperature_dependent",
+                          "export_prisms_json", "list_objects", "drop"}
     assert tools["sample_system"].input_schema["required"] == [
         "db_id", "components", "solution_component", "temperature"
     ]
@@ -367,6 +368,99 @@ def test_fit_resample_and_per_phase_radius(workspace):
 
 
 # ---------------------------------------------------------------------------
+# Tangent phases and temperature-dependent fits
+# ---------------------------------------------------------------------------
+
+
+def sample_at(T, sys_id):
+    return ("sample_system", {"db_id": "db_1", **ALCU, "temperature": T, "n": 200})
+
+
+def fit_solids_tangent(sys_id):
+    return ("fit_quadratic", {"sys_id": sys_id, "x": {"CU": 0.177}, "xdist": 0.02,
+                              "metastable_phases": {"LIQUID": None}, "tangent_phases": ["FCC_A1", "AL2CU"]})
+
+
+def test_tangent_phases_metastable_plane(workspace):
+    # 840 K is above the eutectic (819 K): the liquid is stable at x, and the
+    # FCC_A1/AL2CU tangent is metastable, with the liquid below it
+    _, _, fit, check = run(build_server(workspace), [
+        ("load_database", {"path": "AlCu.TDB"}), sample_at(840.0, "sys_1"),
+        fit_solids_tangent("sys_1"), ("check_fit", {"fit_id": "fit_1"}),
+    ])
+    out = fit.structured_content
+    assert out["tangent_phases"] == ["FCC_A1", "AL2CU"] and out["temperature"] == 840.0
+    assert out["phases"]["LIQUID"]["role"] == "metastable"
+    assert out["phases"]["LIQUID"]["offset_from_plane"] < 0
+    result = check.structured_content
+    assert result["problems"] == []
+    liquid = result["other_phases"]["LIQUID"]
+    assert liquid["fit"] < 0 and liquid["tdb"] < 0
+
+
+def test_tangent_phases_rejects_unknown_phase(workspace):
+    *_, fit = run(build_server(workspace), SAMPLED + [("fit_quadratic", {**FIT[1], "tangent_phases": ["BCC_A2"]})])
+    assert "were not sampled" in error_text(fit)
+
+
+TWO_FITS = [("load_database", {"path": "AlCu.TDB"}),
+            sample_at(769.0, "sys_1"), fit_solids_tangent("sys_1"),
+            sample_at(819.0, "sys_2"), fit_solids_tangent("sys_2")]
+
+
+def test_fit_and_check_temperature_dependent(workspace):
+    *_, tfit, check, mean, export = run(build_server(workspace), TWO_FITS + [
+        ("fit_temperature_dependent", {"fit_ids": ["fit_2", "fit_1"]}),
+        ("check_temperature_dependent", {"tfit_id": "tfit_1"}),
+        ("fit_temperature_dependent", {"fit_ids": ["fit_1", "fit_2"], "c_ref": "mean"}),
+        ("export_prisms_json", {"fit_id": "tfit_1", "path": "td.json", "add_templates": True}),
+    ])
+    out = tfit.structured_content
+    assert out["tfit_id"] == "tfit_1" and out["warnings"] == []
+    assert out["temperatures"] == [769.0, 819.0] and out["fit_ids"] == ["fit_1", "fit_2"]
+    assert set(out["phases"]) == {"FCC_A1_0", "AL2CU", "LIQUID"}
+    for p in out["phases"].values():
+        assert p["c_ref_mode"] == "fit" and p["positive_definite"]
+        assert max(p["residuals"].values()) < 1e-6  # two points: the lines pass through both
+
+    rows = check.structured_content["rows"]
+    assert [r["temperature"] for r in rows] == [769.0, 794.0, 819.0]
+    assert [r["kind"] for r in rows] == ["fit", "interpolated", "fit"]
+    assert check.structured_content["problems"] == []
+    for r in (rows[0], rows[2]):  # two isotherms are reproduced exactly
+        assert all(p["composition_error"] < 1e-6 for p in r["equilibrium_phases"].values())
+        assert r["other_phases"]["LIQUID"] == pytest.approx(r["other_phases_tdb"]["LIQUID"], abs=1e-3)
+    assert rows[1]["equilibrium_phases"]["FCC_A1_0"]["composition_tdb"] is None
+
+    m = mean.structured_content
+    assert all(p["c_ref_mode"] == "mean" and max(map(abs, p["c_ref_1"])) < 1e-12 for p in m["phases"].values())
+
+    written = json.loads((workspace / "td.json").read_text())
+    assert {"A", "A1", "B", "B1", "C", "C1", "c_ref", "c_ref_1", "D", "Q", "c0"} <= set(written["phases"]["LIQUID"])
+    assert "mu_int_Q" in written
+
+
+@pytest.mark.parametrize("args, message", [
+    ({"fit_ids": ["fit_1", "fit_1"]}, "distinct temperatures"),
+    ({"fit_ids": ["fit_1", "fit_2"], "c_ref": {"BCC_A2": "mean"}}, "not in the fits"),
+    ({"fit_ids": ["fit_1", "fit_9"]}, "no quadratic system with ID 'fit_9'"),
+])
+def test_fit_temperature_dependent_rejects(workspace, args, message):
+    *_, result = run(build_server(workspace), TWO_FITS + [("fit_temperature_dependent", args)])
+    assert message in error_text(result)
+
+
+def test_fit_temperature_dependent_needs_matching_phases(workspace):
+    # The second fit uses the stable tangent at x = 0.15 (FCC + AL2CU, no liquid fitted)
+    *_, result = run(build_server(workspace), TWO_FITS[:3] + [
+        sample_at(800.0, "sys_2"),
+        ("fit_quadratic", {"sys_id": "sys_2", "x": {"CU": 0.15}, "xdist": 0.02}),
+        ("fit_temperature_dependent", {"fit_ids": ["fit_1", "fit_2"]}),
+    ])
+    assert "same phases" in error_text(result)
+
+
+# ---------------------------------------------------------------------------
 # Resources and prompts
 # ---------------------------------------------------------------------------
 
@@ -406,6 +500,20 @@ def test_fit_eutectic_prompt(workspace):
     assert 'load_database("AlCu.TDB")' in message.content.text
     assert '{"LIQUID": null}' in message.content.text and '"system.json"' in message.content.text
     assert missing_arg_error is not None
+
+
+def test_fit_eutectic_temperature_range_prompt(workspace):
+    args = {"database": "AlCu.TDB", "components": "CU", "solution_component": "AL",
+            "eutectic_composition": '{"CU": 0.177}', "temperatures": "769, 819, 859",
+            "solid_phases": "FCC_A1, AL2CU", "c_ref": "mean"}
+
+    async def go():
+        async with Client(build_server(workspace)) as client:
+            return (await client.get_prompt("fit_eutectic_temperature_range", args)).messages[0].content.text
+    text = asyncio.run(go())
+    for part in ("769, 819, 859 K", "tangent_phases [FCC_A1, AL2CU]", '{"LIQUID": null}',
+                 'c_ref "mean"', "fit_temperature_dependent", "check_temperature_dependent", '"system.json"'):
+        assert part in text
 
 
 def test_stdio_entry_point(workspace):
